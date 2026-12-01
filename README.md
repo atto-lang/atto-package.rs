@@ -1,11 +1,26 @@
-# atto-package.rs
+# Validate an Atto project entry point
 
-Atto package resolution, manifests, lockfiles and reproducible dependency installation.
+Read a canonical .atto.pkg.toml and resolve its declared main source within the project directory. Reject absolute paths, traversal and symlink escapes.
 
-## First milestone
+## Input
 
-Resolve a fixture twice and verify identical lockfiles.
+Pass the path to the package manifest. This validator supports schema_version 1 with project name, version, root set to ".", and entrypoints.main.
 
-## Status
+## Run
 
-This repository currently documents the proposed scope.
+```sh
+cargo run --locked -- examples/demo/.atto.pkg.toml </dev/null
+```
+
+Expected stdout:
+
+```text
+example 0.1.0
+main src/main.atto
+```
+
+Run the tests with `cargo test --locked`.
+
+## Current scope
+
+This is local package admission. Dependency resolution, registries and lockfiles are future work.
