@@ -1,11 +1,8 @@
-use std::io::{self, Read};
+mod input;
 use std::process::ExitCode;
 
 fn run(_input: &str, args: &[String]) -> Result<String, String> {
-    use std::{
-        fs,
-        path::{Component, Path},
-    };
+    use std::path::{Component, Path};
     let [path] = args else {
         return Err("usage: atto-package MANIFEST".into());
     };
@@ -23,7 +20,11 @@ fn run(_input: &str, args: &[String]) -> Result<String, String> {
     if manifest.parent() != Some(root.as_path()) {
         return Err("manifest resolves outside project root".into());
     }
-    let text = fs::read_to_string(manifest).map_err(|e| e.to_string())?;
+    let text = input::text(
+        input::open_file(manifest).map_err(|e| e.to_string())?,
+        64 * 1024,
+    )
+    .map_err(|e| e.to_string())?;
     let parsed = text.parse::<toml::Value>().map_err(|e| e.to_string())?;
     let required = |table: &str, key: &str| {
         parsed
@@ -47,6 +48,9 @@ fn run(_input: &str, args: &[String]) -> Result<String, String> {
         return Err("name and version must be single tokens".into());
     }
     let entry = required("entrypoints", "main")?;
+    if entry.chars().any(char::is_control) {
+        return Err("entrypoint contains a control character".into());
+    }
     let relative = Path::new(entry);
     if relative.extension().and_then(|s| s.to_str()) != Some("atto")
         || !relative
@@ -66,16 +70,29 @@ fn run(_input: &str, args: &[String]) -> Result<String, String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut input = String::new();
-    let result = io::stdin()
-        .read_to_string(&mut input)
-        .map_err(|error| format!("stdin: {error}"))
-        .and_then(|_| run(&input, &args));
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
+        .collect::<Result<Vec<_>, _>>();
+    let args = match args {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = run("", &args);
     match result {
         Ok(output) => {
-            print!("{output}");
-            ExitCode::SUCCESS
+            use std::io::Write;
+            match std::io::stdout().lock().write_all(output.as_bytes()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("stdout: {error}");
+                    ExitCode::from(2)
+                }
+            }
         }
         Err(error) => {
             eprintln!("{error}");
