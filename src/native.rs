@@ -1,0 +1,95 @@
+use crate::input;
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use toml::Value;
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 63 && s.bytes().enumerate().all(|(i, c)| {
+        c == b'_' || c.is_ascii_lowercase() || (i > 0 && c.is_ascii_digit())
+    })
+}
+
+struct Graph<'a> {
+    root: &'a Path,
+    grant: Option<(&'a str, &'a str)>,
+    seen: HashSet<PathBuf>,
+    found: bool,
+}
+
+impl Graph<'_> {
+    fn visit(&mut self, dir: &Path, doc: &Value, depth: usize) -> Result<(), String> {
+        if depth >= 32 || self.seen.len() >= 128 {
+            return Err("dependency graph limit".into());
+        }
+        if !self.seen.insert(dir.to_owned()) {
+            return Ok(());
+        }
+        if doc.get("schema_version").and_then(Value::as_str) != Some("1")
+            || doc.get("project").and_then(|p| p.get("root")).and_then(Value::as_str) != Some(".")
+        {
+            return Err("unsupported dependency schema".into());
+        }
+        for key in doc.as_table().ok_or("expected manifest table")?.keys() {
+            if !matches!(key.as_str(), "schema_version" | "project" | "entrypoints" | "dependencies" | "native") {
+                return Err(format!("unsupported manifest section {key}"));
+            }
+        }
+        if let Some(native) = doc.get("native") {
+            let (name, hash) = self.grant.ok_or("native access denied")?;
+            let entries = native.as_table().ok_or("invalid native table")?;
+            if entries.len() != 1 || entries.get(name).and_then(Value::as_str) != Some(hash) {
+                return Err("native package or digest denied".into());
+            }
+            self.found = true;
+        }
+        if let Some(deps) = doc.get("dependencies") {
+            let deps = deps.as_table().ok_or("invalid dependencies")?;
+            if deps.len() > 128 {
+                return Err("dependency fanout limit".into());
+            }
+            for (name, path) in deps {
+                let path = Path::new(path.as_str().ok_or("expected local path")?);
+                if !identifier(name) || path.as_os_str().is_empty()
+                    || !path.components().all(|p| matches!(p, Component::Normal(_)))
+                {
+                    return Err("invalid local dependency".into());
+                }
+                let child = dir.join(path).canonicalize().map_err(|e| e.to_string())?;
+                // Strict descent also excludes symlink cycles.
+                if child == dir || !child.starts_with(dir) || !child.starts_with(self.root) {
+                    return Err("dependency must descend within its package".into());
+                }
+                let file = child.join(".atto.pkg.toml").canonicalize().map_err(|e| e.to_string())?;
+                if file.parent() != Some(child.as_path()) {
+                    return Err("dependency manifest escape".into());
+                }
+                let file = input::open_file(file).map_err(|e| e.to_string())?;
+                let text = input::text(file, 64 * 1024).map_err(|e| e.to_string())?;
+                let parsed = text.parse::<Value>().map_err(|e| e.to_string())?;
+                self.visit(&child, &parsed, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn admit(root: &Path, manifest: &Value, args: &[String]) -> Result<(), String> {
+    let grant = match args {
+        [] => None,
+        [flag, p] if flag == "--profile" && (p == "tenant" || p == "regular") => None,
+        [flag, p, allow, name, hash]
+            if flag == "--profile" && p == "regular" && allow == "--allow-native"
+                && identifier(name) && hash.len() == 64
+                && hash.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) =>
+        {
+            Some((name.as_str(), hash.as_str()))
+        }
+        _ => return Err("invalid native grant or profile".into()),
+    };
+    let mut graph = Graph { root, grant, found: false, seen: HashSet::new() };
+    graph.visit(root, manifest, 0)?;
+    if grant.is_some() && !graph.found {
+        return Err("native grant has no declaration".into());
+    }
+    Ok(())
+}

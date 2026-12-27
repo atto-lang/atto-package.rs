@@ -1,9 +1,10 @@
 mod input;
+mod native;
 use std::process::ExitCode;
 
 fn run(_input: &str, args: &[String]) -> Result<String, String> {
     use std::path::{Component, Path};
-    let [path] = args else {
+    let [path, options @ ..] = args else {
         return Err("usage: atto-package MANIFEST".into());
     };
     let path = Path::new(path);
@@ -26,6 +27,7 @@ fn run(_input: &str, args: &[String]) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     let parsed = text.parse::<toml::Value>().map_err(|e| e.to_string())?;
+    native::admit(&root, &parsed, options)?;
     let required = |table: &str, key: &str| {
         parsed
             .get(table)

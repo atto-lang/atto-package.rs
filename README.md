@@ -23,7 +23,9 @@ Run the tests with `cargo test --locked`.
 
 ## Current scope
 
-This is local package admission. Dependency resolution, registries and lockfiles are future work.
+Local graph preview accepts [dependencies] entries mapping names to strict subdirectories containing .atto.pkg.toml. Maximum 32 levels and 128 manifests. Unknown top-level sections fail closed. Use a read-only project snapshot.
+
+A [native] entry maps one package name to its lowercase SHA-256 string. The default and --profile tenant deny native declarations throughout the graph. A host may pass MANIFEST --profile regular --allow-native NAME SHA256 with an independently trusted digest. Every declaration must match. This validates declarations only. The ABI installer verifies artifact bytes.
 
 ## Input limits
 
