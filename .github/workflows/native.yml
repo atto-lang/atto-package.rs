@@ -11,3 +11,4 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked
+      - run: sh tests/host.sh

@@ -142,3 +142,15 @@ This documentation does not independently establish
 feature availability or backend parity.
 
 <!-- atto-cli-bootstrap:end -->
+
+### Trusted Linux host
+
+After building atto-native-deps-abi.c PR 1, use its absolute build/pinned
+path and a private absolute store path. The host controls all command arguments.
+Never let a tenant invoke this command. Use a trusted digest for the current
+target. An immutable project graph is checked again before each invocation.
+
+```sh
+atto-package .atto.pkg.toml --profile regular --allow-native math "$hash" --host "$helper" "$store" install build/math.so
+atto-package .atto.pkg.toml --profile regular --allow-native math "$hash" --host "$helper" "$store" call maximum 42 6
+```

@@ -93,3 +93,28 @@ pub fn admit(root: &Path, manifest: &Value, args: &[String]) -> Result<(), Strin
     }
     Ok(())
 }
+
+// The embedding host owns the full CLI including executable, digest and store.
+// Project data must never select a process or add arguments.
+pub fn execute(args: &[String]) -> Result<u8, String> {
+    let [_, _, profile, _, name, hash, _, helper, store, action @ ..] = args else {
+        return Err("missing native host arguments".into());
+    };
+    if profile != "regular" || !Path::new(helper).is_absolute() || !Path::new(store).is_absolute() {
+        return Err("regular profile and absolute host paths required".into());
+    }
+    match action {
+        [op, _] if op == "install" => {}
+        [op, symbol, a, b] if op == "call" && identifier(symbol)
+            && a.parse::<i64>().is_ok() && b.parse::<i64>().is_ok() => {}
+        _ => return Err("expected install FILE or call SYMBOL I64 I64".into()),
+    }
+    crate::run("", &args[..6])?;
+    let status = std::process::Command::new(helper)
+        .env_clear()
+        .args([profile, name, name, hash, store])
+        .args(action)
+        .status()
+        .map_err(|e| e.to_string())?;
+    status.code().and_then(|n| u8::try_from(n).ok()).ok_or("native host failed".into())
+}

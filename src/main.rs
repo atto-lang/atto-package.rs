@@ -83,6 +83,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.get(6).map(String::as_str) == Some("--host") {
+        return match native::execute(&args) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let result = run("", &args);
     match result {
         Ok(output) => {
