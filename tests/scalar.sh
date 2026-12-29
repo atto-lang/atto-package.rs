@@ -13,7 +13,7 @@ printf '[package]\nname="@org.project.app"\nversion="1.0.0"\n[dependencies]\n"%s
 printf '[package]\nname="%s"\nversion="1.0.0"\n' "$name" >"$dir/.atto.pkg.toml"
 echo 'pub fnc main(): int { return bump(41); }' >app.atto
 deny() {
-    if "$pkg" compile-pinned "$compiler" "$1" "$2" app.atto denied 2>err; then exit 1; fi
+    if "$pkg" compile-pinned "$compiler" "$1" "$2" app.atto denied "${@:4}" 2>err; then exit 1; fi
     grep -Fq "$3" err
     test ! -e denied
 }
@@ -38,13 +38,36 @@ for i in 1 2 3; do
     "$pkg" install --refresh
     deny "$name@1.0.1" "$pin" 'direct locked dependency'
     if [[ $i == 3 ]]; then
+        deny "$name@1.0.0" "$pin" 'consumer inputs' --reuse checked1 "$lock1"
         deny "$name@1.0.0" "$pin" call_arity
         break
     fi
-    if [[ $i == 2 ]]; then deny "$name@1.0.0" "$(cat pin1)" 'pin mismatch'; fi
+    if [[ $i == 2 ]]; then
+        deny "$name@1.0.0" "$(cat pin1)" 'pin mismatch' --reuse checked1 "$lock1"
+        deny "$name@1.0.0" "$pin" 'frozen build inputs' --frozen "$lock1"
+        "$pkg" compile-pinned "$compiler" "$name@1.0.0" "$pin" app.atto reused --reuse checked1 "$lock1" | grep ' reused '
+        cmp checked1/app.o reused/app.o
+        cmp "$dir/library.o" reused/library.o
+        link_test reused reused 43
+    fi
     "$pkg" compile-pinned "$compiler" "$name@1.0.0" "$pin" app.atto "checked$i"
     cmp "$dir/library.o" "checked$i/library.o"
     link_test "checked$i" "checked$i" "$((41+i))"
+    if [[ $i == 1 ]]; then
+        cp checked1/.atto.build.lock .
+        lock1=$(hash .atto.build.lock)
+        "$pkg" compile-pinned "$compiler" "$name@1.0.0" "$pin" app.atto frozen --frozen "$lock1"
+        cmp checked1/app.o frozen/app.o
+        deny "$name@1.0.0" "$pin" 'build lock pin mismatch' --reuse frozen "$pin"
+        echo bad >frozen/app.o
+        deny "$name@1.0.0" "$pin" 'cached object changed' --reuse frozen "$lock1"
+        cp app.atto backup
+        echo changed >app.atto
+        deny "$name@1.0.0" "$pin" 'consumer inputs' --reuse checked1 "$lock1"
+        mv backup app.atto
+    else
+        cmp checked2/.atto.build.lock reused/.atto.build.lock
+    fi
 done
 cmp v1/library.atto.h v2/library.atto.h
 link_test checked1 checked2 43

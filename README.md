@@ -188,12 +188,44 @@ using lowercase hex SHA-256 values and no newline. An exact direct locked
 package must contain `library.atto.h` and `library.o` at its root.
 The adapter checks the Zed identity and SC-01 v2 ABI. The compiler checks
 canonical encoding, native target and scalar calls via `--use-pinned`.
-On success the new output directory contains `app.o` and the original
-`library.o`. Keep the project and output parent stable. Each input and
-output file is limited to 64 KiB. The command neither links nor executes
-these objects. Trust in native code still requires independent review.
+On success the output directory contains `app.o`, the original `library.o`
+and a candidate `.atto.build.lock`. The command prints its SHA-256. Keep
+the project, compiler, cache and output parent stable. Each package input,
+application source, record and object is limited to 64 KiB. The compiler
+executable is hashed separately. This command never links or runs the objects.
+
+#### Frozen builds and consumer reuse
+
+This experimental build lock covers one SC-01 v2 direct dependency and
+one target per output directory. It records both package identities, target,
+compiler executable, application source, header, source lock, pair pin and
+consumer object. It does not replace `.atto.lock`.
+
+- To reproduce a reviewed build, copy its record to the project root and
+  append `--frozen "$BUILD_LOCK_SHA256"`. The command checks inputs before
+  execution and compares the entire output record before publication.
+- To reuse a previously compiled consumer, append
+  `--reuse previous-output "$PREVIOUS_LOCK_SHA256"`. Supply the current
+  dependency's independent pair pin as usual. The previous build record
+  and cached app object are verified before use. No compiler process runs.
+  A changed library implementation can be relinked with the same consumer
+  when the header, identities, source, target and compiler are unchanged.
+  The resulting record binds the current graph and replacement pair.
+- Combine the options in that order to enforce the current build lock
+  during reuse. A mismatch fails without publishing an output directory.
+
+Take both expected hashes from a trusted build or release channel. Never
+derive trust from the cache itself. Only use this path with the linked
+SC-01 compiler contract in a fixed native environment. Dynamic toolchain
+dependencies and final linker output are outside the record. The scalar
+consumer compiles from a single header and application source. General
+generic, inline and multi-package reuse require separate compiler support.
+
 The Linux test `bash tests/scalar.sh /absolute/oresc target/debug/atto-package`
-links and runs only locally generated examples.
+links and runs locally generated examples after removing dependency source.
+For the full Linux suite, set `ATTO_TEST_ORESC` and `ATTO_TEST_ZED` to
+absolute executable paths and run
+`cargo test --locked --all-targets -- --include-ignored`.
 
 ### Build comparison
 

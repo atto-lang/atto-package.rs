@@ -89,3 +89,17 @@ fn offline_graph_timings() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a trusted ATTO_TEST_ORESC and native Linux linker"]
+fn native_scalar_consumption() {
+    let compiler = std::env::var_os("ATTO_TEST_ORESC").expect("ATTO_TEST_ORESC");
+    let status = Command::new("bash")
+        .arg("tests/scalar.sh")
+        .arg(compiler)
+        .arg(env!("CARGO_BIN_EXE_atto-package"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
