@@ -110,11 +110,19 @@ pub fn execute(args: &[String]) -> Result<u8, String> {
         _ => return Err("expected install FILE or call SYMBOL I64 I64".into()),
     }
     crate::run("", &args[..6])?;
-    let status = std::process::Command::new(helper)
-        .env_clear()
+    let mut command = std::process::Command::new(helper);
+    command.env_clear()
         .args([profile, name, name, hash, store])
-        .args(action)
-        .status()
-        .map_err(|e| e.to_string())?;
-    status.code().and_then(|n| u8::try_from(n).ok()).ok_or("native host failed".into())
+        .args(action);
+    // Keep the PID observed by the caller. A cancelled manager must not
+    // leave a native call running in a second process.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("native helper requires Linux".into())
+    }
 }

@@ -30,3 +30,24 @@ if invoke tenant; then exit 1; fi
 test ! -e "$root/called"
 test "$(invoke regular)" = 42
 test -f "$root/called"
+
+# The launcher must become the helper. A timeout sent to its PID must
+# terminate the active operation, including when it ignores SIGTERM.
+cat > "$root/helper" <<'END'
+#!/bin/sh
+trap '' TERM
+echo "$$" > "$5/pid"
+exec sleep 15
+END
+target/debug/atto-package "$root/.atto.pkg.toml" --profile regular --allow-native math "$hash" --host "$root/helper" "$root" call maximum 1 2 &
+pid=$!
+for i in $(seq 1 100); do
+    if test -s "$root/pid"; then break; fi
+    sleep 0.02
+done
+actual=$(cat "$root/pid")
+kill -KILL "$pid"
+status=0
+wait "$pid" || status=$?
+test "$status" = 137
+test "$actual" = "$pid"

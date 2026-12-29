@@ -154,3 +154,8 @@ target. An immutable project graph is checked again before each invocation.
 atto-package .atto.pkg.toml --profile regular --allow-native math "$hash" --host "$helper" "$store" install build/math.so
 atto-package .atto.pkg.toml --profile regular --allow-native math "$hash" --host "$helper" "$store" call maximum 42 6
 ```
+
+Linux native dispatch replaces the launcher with the admitted helper using
+exec. The supervising caller can cancel the active helper by PID and must
+wait for termination. This does not undo side effects or manage independent
+processes created by a library. Other systems reject this host mode.
