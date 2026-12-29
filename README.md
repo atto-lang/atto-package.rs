@@ -28,7 +28,7 @@ Run `atto-package` from a stable, trusted project directory. The
 [package dependencies v1 target](https://github.com/atto-lang/atto-spec/blob/main/language/package-dependencies-v1.md)
 uses `.atto.pkg.toml` with a `[package]` name such as `@acme.bar.app` and
 an exact version such as `1.0.0`. This differs from the older `[project]`
-entry-point example above. The library exports `run`, `install`, `verify_binary` and `build_plan`.
+entry-point example above. The library exports `run`, `install`, `verify_binary`, `verify_receipts`, `compile_pinned` and `build_plan`.
 The original `cargo run --example lock --` read-only commands remain available.
 
 | atto-package arguments | Behavior |
@@ -96,6 +96,21 @@ Key distribution, revocation updates and the policy's own integrity remain
 the caller's responsibility. Plain `lock check` verifies the existing lock
 and tree bytes only.
 
+For rotation, replace the two single-key fields with a list in the same
+package table. Supply distinct verified public keys for each key ID.
+
+```toml
+keys = [
+  { key_id="release-1", algorithm="ed25519", public_key_multibase="zOLD", state="retired" },
+  { key_id="release-2", algorithm="ed25519", public_key_multibase="zNEW", state="active" }
+]
+```
+
+With `--trust`, active keys can sign new selections. Retired keys can
+only restore an existing matching lock without `--refresh`. Revoked keys
+are denied even on warm installs. Use a trusted prior lock and current
+policy on every install. The installer cannot detect policy rollback.
+
 ### Shared archives
 
 Pass `--archive-store /absolute/existing/directory` to reuse compressed
@@ -142,6 +157,44 @@ files, load code, inspect machine instructions or establish ABI compatibility.
 The result applies only to the inspected bytes. A compiler must separately
 approve its target, toolchain and execution contracts before linking.
 
+### Offline APB0 replay
+
+```sh
+atto-package verify-receipts /absolute/verifier snapshot proof.apb 7 model
+```
+
+Use an independently trusted [APB0 verifier](https://github.com/atto-lang/atto-formal-verification/commit/a55748f85a4b38d153f5c0fd2f11df16adfb2aee)
+and stable inputs. Supply the epoch and target from consumer policy.
+The snapshot must contain the exact project `.zpkg.lock`, numbered archives
+and MIR files, and a dependency-first `consumer.plan` with explicit edges
+in column seven (sorted comma-separated prior indices or `-`). The adapter
+matches 1–32 packages to the locked trees and checks every dependency edge.
+Live path dependencies are unsupported. Only the verifier executes.
+Success establishes the disjoint-bytes host model for the supplied inputs.
+It does not prove that MIR came from a compiler or establish ownership safety.
+Run `bash tests/replay.sh /path/to/experiments target/debug/atto-package`
+on Linux with the linked revision to exercise a synthetic two-package proof.
+
+### Native scalar consumer
+
+```sh
+atto-package compile-pinned /absolute/oresc @org.project.math@1.0.0 "$PAIR_SHA256" app.atto checked
+```
+
+Use a trusted [native compiler](https://github.com/atto-lang/atto-source.rs/commit/f95b1820c78f3fc780e398239d2b475adb968749)
+and an independently authenticated pair pin for this release. The pin is
+the lowercase SHA-256 of `atto-native-pair-v1:HEADER_HASH:OBJECT_HASH`,
+using lowercase hex SHA-256 values and no newline. An exact direct locked
+package must contain `library.atto.h` and `library.o` at its root.
+The adapter checks the Zed identity and SC-01 v2 ABI. The compiler checks
+canonical encoding, native target and scalar calls via `--use-pinned`.
+On success the new output directory contains `app.o` and the original
+`library.o`. Keep the project and output parent stable. Each input and
+output file is limited to 64 KiB. The command neither links nor executes
+these objects. Trust in native code still requires independent review.
+The Linux test `bash tests/scalar.sh /absolute/oresc target/debug/atto-package`
+links and runs only locally generated examples.
+
 ### Build comparison
 
 Provide a TOML config with nonempty string fields `target`, `compiler`,
@@ -150,6 +203,8 @@ relative to the caller's working directory. The entire file is hashed.
 The comparison reports source-tree changes, changed manager bindings, live
 path packages, removals and downstream effects. Optional `interface.oresi`
 files inside locked trees are fingerprinted as bytes after a v1 header check.
+Native `library.atto.h` files get a separate byte fingerprint. A changed object
+with a stable header still triggers downstream rechecks.
 The tests use the [LLVM scalar fixture](https://github.com/atto-lang/atto-source.llvm/pull/2270)
 and [JS digest vectors](https://github.com/atto-lang/atto-source.js/pull/1132).
 The report is advisory. It never authorizes ABI compatibility or binary reuse.

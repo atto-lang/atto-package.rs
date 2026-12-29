@@ -1,4 +1,8 @@
 //! Offline Atto dependency graphs for trusted, stable project directories.
+mod scalar;
+pub use scalar::compile_pinned;
+mod proof;
+pub use proof::verify_receipts;
 mod artifact;
 pub use artifact::verify_binary;
 mod plan;
@@ -181,6 +185,7 @@ struct Inputs<'a> {
     store: Option<&'a Path>,
     cache: Option<&'a Path>,
     policy: Option<&'a Value>,
+    restoring: bool,
 }
 fn project(
     root: &Path,
@@ -207,7 +212,7 @@ fn project(
             return Err(format!("version mismatch or duplicate Atto identity {id}"));
         }
         if let Some(policy) = inputs.policy {
-            zed::verify(policy, root, n, p)?
+            zed::verify(policy, root, n, p, inputs.restoring)?
         }
         if let Some(dir) = inputs.cache {
             zed::cache(dir, p, &data)?
@@ -877,18 +882,21 @@ size={}
         assert_eq!(before, fs::read(p.0.join(".atto.lock")).unwrap());
     }
     fn signed_inputs(p: &Project) -> Vec<String> {
+        sign_as(p, 23, "testkey")
+    }
+    fn sign_as(p: &Project, seed: u8, kid: &str) -> Vec<String> {
         use ed25519_dalek::{Signer, SigningKey};
         use zed_interfaces::signing::{
             encode_multibase_base58btc, DetachedSignatureV1, SignedVersionV1, VersionAttestationV1,
             SIGNED_VERSION_SCHEMA_V1,
         };
-        let key = SigningKey::from_bytes(&[23; 32]);
+        let key = SigningKey::from_bytes(&[seed; 32]);
         let public = encode_multibase_base58btc(&key.verifying_key().to_bytes());
         let original = zed(p);
         let mut lock = zed::selection(original.as_bytes()).unwrap();
         let mut policy = String::new();
         for item in &mut lock.packages {
-            item.signed_by = Some("testkey".into());
+            item.signed_by = Some(kid.into());
             item.signing_key = Some(public.clone());
             let mut metadata = SignedVersionV1 {
                 schema: SIGNED_VERSION_SCHEMA_V1.into(),
@@ -909,12 +917,12 @@ size={}
             let sig = key.sign(&metadata.preimage().unwrap());
             metadata
                 .signatures
-                .push(DetachedSignatureV1::new("testkey", &sig.to_bytes()));
+                .push(DetachedSignatureV1::new(kid, &sig.to_bytes()));
             p.put(
                 &format!("archives/{}.signed.toml", item.sha256),
                 toml::to_string(&metadata).unwrap(),
             );
-            policy+=&format!("[package.'@test.pkg.{}']\ncoordinate='{}'\nregistry='{}'\nkey_id='testkey'\npublic_key='{public}'\n",item.name,item.full_name(),item.source);
+            policy+=&format!("[package.'@test.pkg.{}']\ncoordinate='{}'\nregistry='{}'\nkey_id='{kid}'\npublic_key='{public}'\n",item.name,item.full_name(),item.source);
         }
         p.put(".zpkg.lock", lock.to_toml_string().unwrap());
         p.put(".zpkg.toml","[package]\norg='test'\nname='app'\nversion='1.0.0'\n[package.repository]\nvcs='git'\nurl='https://github.com/test/app'\n[dependencies]\n'test/a'='1.0.0'\n");
@@ -1098,5 +1106,51 @@ size={}
         assert!(check(target, &pin, &changed)
             .unwrap_err()
             .contains("binary file mismatch"));
+    }
+    #[test]
+    fn key_lifecycle() {
+        use ed25519_dalek::SigningKey;
+        use zed_interfaces::signing::encode_multibase_base58btc;
+        let p = Project::new();
+        let args = signed_inputs(&p);
+        let key = |seed: u8, kid: &str, state: &str| {
+            let public = encode_multibase_base58btc(
+                &SigningKey::from_bytes(&[seed; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            );
+            format!("{{ key_id='{kid}', public_key_multibase='{public}', algorithm='ed25519', state='{state}' }}")
+        };
+        let policy = |keys: &str| {
+            let mut out = String::new();
+            for name in ["a", "b"] {
+                out+=&format!("[package.'@test.pkg.{name}']\ncoordinate='test/{name}'\nregistry='https://registry.example.org'\nkeys=[{keys}]\n");
+            }
+            p.put("policy.toml", out)
+        };
+        let retired = key(23, "testkey", "retired");
+        let active = key(44, "next", "active");
+        policy(&retired);
+        assert!(install(&p.0, &args).is_err());
+        policy(&key(23, "testkey", "active"));
+        install(&p.0, &args).unwrap();
+        let mut refresh = args.clone();
+        refresh.push("--refresh".into());
+        policy(&format!("{retired},{active}"));
+        install(&p.0, &args).unwrap();
+        assert!(install(&p.0, &refresh).is_err());
+        policy(&key(23, "testkey", "revoked"));
+        assert!(install(&p.0, &args).is_err());
+        sign_as(&p, 44, "next");
+        policy(&format!("{retired},{active}"));
+        install(&p.0, &refresh).unwrap();
+        let before = fs::read(p.0.join(".atto.lock")).unwrap();
+        for duplicate in [key(44, "alias", "revoked"), key(45, "next", "active")] {
+            policy(&format!("{active},{duplicate}"));
+            assert!(install(&p.0, &args).is_err())
+        }
+        policy(&key(44, "next", "revoked"));
+        assert!(install(&p.0, &args).is_err());
+        assert_eq!(before, fs::read(p.0.join(".atto.lock")).unwrap())
     }
 }

@@ -81,11 +81,61 @@ pub(super) fn covers(manifest: &[u8], bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+// Trust comes from the consumer. A manager pin can only select an already
+// authorized key. Reject ambiguous IDs and aliases of revoked key material.
+fn authorize(
+    binding: &toml::Value,
+    pin: &zed_interfaces::signing::PublisherKeyV1,
+    restoring: bool,
+) -> Result<()> {
+    use zed_interfaces::signing::{PublisherKeyStateV1, PublisherKeyV1};
+    let table = binding
+        .as_table()
+        .ok_or("expected publisher policy table")?;
+    let Some(keys) = table.get("keys") else {
+        if table.len() != 4
+            || field(binding, "key_id")? != pin.key_id
+            || field(binding, "public_key")? != pin.public_key_multibase
+        {
+            return Err("publisher pin mismatch".into());
+        }
+        return Ok(());
+    };
+    if table.len() != 3 {
+        return Err("ambiguous publisher policy".into());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut material = std::collections::BTreeSet::new();
+    let mut allowed = false;
+    for item in keys.as_array().ok_or("expected publisher key list")? {
+        let k: PublisherKeyV1 = item
+            .clone()
+            .try_into()
+            .map_err(|e| format!("bad publisher key: {e}"))?;
+        k.validate()?;
+        if !ids.insert(k.key_id.clone()) || !material.insert(k.public_key()?) {
+            return Err("duplicate publisher key id or material".into());
+        }
+        if k.key_id == pin.key_id && k.public_key_multibase == pin.public_key_multibase {
+            allowed = match k.state {
+                PublisherKeyStateV1::Active => true,
+                PublisherKeyStateV1::Retired => restoring,
+                PublisherKeyStateV1::Revoked => false,
+            };
+        }
+    }
+    if !allowed {
+        return Err("unapproved, retired or revoked publisher key".into());
+    }
+    Ok(())
+}
+
 pub(super) fn verify(
     policy: &toml::Value,
     root: &Path,
     atto: &str,
     p: &LockedPackage,
+    restoring: bool,
 ) -> Result<()> {
     let binding = policy
         .get("package")
@@ -93,14 +143,10 @@ pub(super) fn verify(
         .ok_or_else(|| format!("untrusted package {atto}"))?;
     let key = p.pinned_key().ok_or("missing Zed publisher pin")?;
     key.validate()?;
-    if field(binding, "coordinate")? != p.full_name()
-        || field(binding, "registry")? != p.source
-        || field(binding, "key_id")? != key.key_id
-        || field(binding, "public_key")? != key.public_key_multibase
-        || binding.as_table().is_none_or(|t| t.len() != 4)
-    {
+    if field(binding, "coordinate")? != p.full_name() || field(binding, "registry")? != p.source {
         return Err(format!("publisher or registry mismatch for {atto}"));
     }
+    authorize(binding, &key, restoring)?;
     let path = directory(root, "archives", false)?.join(format!("{}.signed.toml", p.sha256));
     let signed: SignedVersionV1 = parse(&read(&path)?)?
         .try_into()

@@ -235,6 +235,7 @@ pub fn install(root: &Path, args: &[String]) -> Result<String> {
             store: store.as_deref(),
             cache,
             policy: policy.as_ref(),
+            restoring: prior.is_some() && !refresh,
         },
     )?;
     if prior.is_some() && !refresh {

@@ -11,6 +11,7 @@ struct Snapshot {
     config: String,
     manager: Option<String>,
     interfaces: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
 }
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -27,10 +28,19 @@ impl Snapshot {
                 return Err(format!("empty build field {k}"));
             }
         }
+        let mut headers = BTreeMap::new();
         let mut interfaces = BTreeMap::new();
         for (name, (_, path, locked)) in &graph.seen {
             if !locked {
                 continue;
+            }
+            let header = path.join("library.atto.h");
+            match fs::symlink_metadata(&header) {
+                Ok(_) => {
+                    headers.insert(name.clone(), hash(&read(&header)?));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
             }
             let file = path.join("interface.oresi");
             match fs::symlink_metadata(&file) {
@@ -55,6 +65,7 @@ impl Snapshot {
             config: hash(&bytes),
             manager,
             interfaces,
+            headers,
         })
     }
 }
@@ -81,6 +92,7 @@ pub fn build_plan(root: &Path, args: &[String]) -> Result<String> {
         let (name, _) = id.rsplit_once('@').ok_or("invalid package id")?;
         let pin = now.graph.pins.get(name);
         let interface = now.interfaces.get(name);
+        let header = now.headers.get(name);
         let reason = match &base {
             _ if pin.is_none() => "RECHECK live project",
             None => "BUILD no baseline",
@@ -88,6 +100,7 @@ pub fn build_plan(root: &Path, args: &[String]) -> Result<String> {
             Some(old) if old.manager != now.manager => "RECHECK manager binding changed",
             Some(old) if !old.graph.pins.contains_key(name) => "BUILD new dependency",
             Some(old) if old.interfaces.get(name) != interface => "BUILD interface bytes changed",
+            Some(old) if old.headers.get(name) != header => "BUILD native header changed",
             Some(old) if old.graph.pins.get(name) != pin => "BUILD tree or location changed",
             Some(_) if now.graph.edges[id].iter().any(|dep| changed.contains(dep)) => {
                 "RECHECK dependency changed"
@@ -103,6 +116,9 @@ pub fn build_plan(root: &Path, args: &[String]) -> Result<String> {
         }
         if let Some(digest) = interface {
             report.push_str(&format!(" interface_sha256={digest}"))
+        }
+        if let Some(digest) = header {
+            report.push_str(&format!(" header_sha256={digest}"))
         }
         report.push('\n');
     }
@@ -194,6 +210,11 @@ mod tests {
         let report = compare().unwrap();
         assert!(report.contains("BUILD tree"));
         assert!(report.contains("RECHECK dependency changed"));
+        fs::write(dep.join("library.atto.h"), "opaque").unwrap();
+        crate::install(new.path(), &["--refresh".into()]).unwrap();
+        let report = compare().unwrap();
+        assert!(report.contains("BUILD native header changed"));
+        assert!(report.contains(&format!("header_sha256={}", hash(b"opaque"))));
         fs::write(dep.join("interface.oresi"), fixture("tax")).unwrap();
         crate::install(new.path(), &["--refresh".into()]).unwrap();
         assert!(compare().unwrap().contains("BUILD interface bytes changed"));
