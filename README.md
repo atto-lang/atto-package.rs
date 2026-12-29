@@ -1,4 +1,4 @@
-# Validate an Atto project entry point
+# Atto package validation and offline installation
 
 Read a canonical .atto.pkg.toml and resolve its declared main source within the project directory. Reject absolute paths, traversal and symlink escapes.
 
@@ -21,61 +21,81 @@ main src/main.atto
 
 Run the tests with `cargo test --locked`.
 
-## Current scope
+## Offline package graphs
 
-The main binary validates local entry points. A separate Rust example exercises the
+Build with `cargo build --locked` using Rust 1.89 or later for file locking.
+Run `atto-package` from a stable, trusted project directory. The
 [package dependencies v1 target](https://github.com/atto-lang/atto-spec/blob/main/language/package-dependencies-v1.md)
-for offline library graphs.
+uses `.atto.pkg.toml` with a `[package]` name such as `@acme.bar.app` and
+an exact version such as `1.0.0`. This differs from the older `[project]`
+entry-point example above. The library exports `run`, `install` and `build_plan`.
+The original `cargo run --example lock --` read-only commands remain available.
 
-### Offline lock example
-
-Build with `cargo build --locked --example lock`. Run the resulting executable from
-a stable project directory containing a trusted `.atto.pkg.toml` with a
-`[package]` name such as `@acme.bar.app` and an exact version such as `1.0.0`.
-This profile is separate from the older `[project]` entry-point example above.
-
-| Command | Result |
+| atto-package arguments | Behavior |
 | --- | --- |
-| `lock print` | Emit a candidate vendor-only `.atto.lock` on stdout for review |
-| `lock project` | Emit a candidate projection from a validated package-only Zed v1 lock and local archives |
-| `lock check` | Verify canonical bytes, exact dependency closure and vendored content |
-| `lock deps` | Verify first, then list dependencies before consumers, including the root |
-| `lock why @acme.net.http` | Verify first, then show a shortest path to the package |
+| `lock print` | Print a candidate vendor-only lock |
+| `lock project` | Compare prevalidated Zed archives with existing vendor folders and print a candidate lock |
+| `lock --check` or `lock check` | Verify canonical bytes, exact closure, manager binding and tree contents |
+| `deps` | Verify and list dependencies before consumers |
+| `why @acme.net.http` | Verify and show a shortest path from the root |
+| `install` or `install --offline` | Publish a missing vendor lock or verify the existing selection |
+| `install --zed /absolute/path/to/zed` | Run Zed validation and install the local archive selection |
+| `install --locked` or `install --frozen` | Require an existing lock. May restore missing cached objects without changing lock bytes |
+| `install --refresh` | Explicitly regenerate a lock. Include `--zed` for a Zed selection |
+| `build-plan CONFIG [BASELINE_DIR BASELINE_CONFIG]` | Compare verified input graphs and report reasons for rechecking packages |
 
-For example, declare `"@acme.net.http" = "1.4.2"` under `[dependencies]` and
-place that library in `vendor/acme.net.http/` with its own manifest. Review
-the output of `print` before saving it as `.atto.lock`. The vendor-only header
-omits " from .zpkg.lock". Verification accepts custom canonical vendor folders.
+All operations are offline. Commands print results on stdout. Errors go to
+stderr with status 2. The installed executable is `atto-package`. A top-level
+`atto` launcher is outside this change.
+
+### Installation and trust
+
+For vendor-only generation declare `"@acme.net.http" = "1.4.2"` in
+`[dependencies]` and put that package in `vendor/acme.net.http/`.
 Local path dependencies remain live, including explicitly declared sibling
 directories. Their reachable versioned dependencies must still be locked.
 
-With a sibling `.zpkg.lock`, verification requires the exact manager file digest.
-For `project`, first validate the manager lock through Zed. Supply each pinned
-archive as `archives/<sha256>.tar.gz` and its corresponding vendor directory
-as above. The example checks each archive size and digest before reading its
-contents in memory. It obtains Atto names from the root manifests, checks
-versions and compares the resulting file tree digests with the vendored files.
-Every selected package must be reachable. Only simple tar.gz archives with
-normal files and directories are supported, up to 64 KiB compressed and
-8 MiB expanded. ZIP, extended tar headers, mixed ecosystems and wrapper
-directories are outside this profile. The archive staging layout is local
-to this example.
+For Zed, supply a trusted `.zpkg.toml`, a package-only v1 `.zpkg.lock` and
+`archives/<sha256>.tar.gz` for each package. This local staging layout belongs
+to this tool. For new or refreshed manager installations the specified
+executable runs `validate --manifest .zpkg.toml --lock .zpkg.lock --require-lock`.
+The read-only `lock project` assumes the caller already validated that selection.
+The adapter reads Atto identities from archive root manifests and requires exact
+version agreement and graph closure. It assumes trusted registry selection,
+publisher authorization and coordinate mapping. It does not verify signatures.
 
-Review the mapping and emitted lock before trusting it. The example assumes
-trusted manager inputs and does not verify publisher authority or signatures.
-Subsequent `check` calls verify the manager digest and vendor graph without
-requiring the archives again.
+The installer checks each archive's size and digest before staging regular
+files in a private temporary directory. It verifies the Atto tree digest and
+publishes objects in `.atto/objects/<tree_sha256>`. Commit the project lock
+files and keep this local cache out of source control. Cooperating writers
+serialize on `.atto/install.lock`. A same-directory atomic replacement of
+`.atto.lock` commits the selection after graph verification. Failed installations
+can leave unreferenced objects. Existing corrupt objects are rejected.
+A Zed refresh rejects changed contents for a retained name and version.
+This comparison covers adjacent locks only. Always review manager and Atto
+lock changes together. A changed manager file invalidates the previous pair.
 
-Use a stable, trusted checkout. Filesystem checks assume no concurrent changes.
-Limits include 64 KiB per file, 4,096 entries per vendor tree, 255 bytes per tree
-path, 512 packages and 64 levels including the root. Folder components use the
-portable ASCII tree alphabet. No downloads, installation, compilation or
-modification of project files occur. Run `cargo test --locked` for the example
-and entry-point tests.
+Inputs must remain stable against external writers. The lock does not protect
+against a hostile filesystem or guarantee power-loss durability. Limits include
+64 KiB per file or compressed archive, 8 MiB expanded per archive, 4,096 tree
+entries, 255 bytes per tree path, 512 packages and 64 levels including the root.
+The archive reader accepts simple tar.gz files with portable relative names.
+ZIP, extended tar headers, mixed ecosystems and wrapper directories are unsupported.
 
-## Input limits
+### Build comparison
 
-File inputs must be regular files and are limited to 64 KiB per file.
+Provide a TOML config with nonempty string fields `target`, `compiler`,
+`backend`, `linker`, `runtime`, `profile` and `linkage`. Config paths are
+relative to the caller's working directory. The entire file is hashed.
+The comparison reports source-tree changes, changed manager bindings, live
+path packages, removals and downstream effects. Optional `interface.oresi`
+files inside locked trees are fingerprinted as bytes after a v1 header check.
+The tests use the [LLVM scalar fixture](https://github.com/atto-lang/atto-source.llvm/pull/2270)
+and [JS digest vectors](https://github.com/atto-lang/atto-source.js/pull/1132).
+The report is advisory. It never authorizes ABI compatibility or binary reuse.
+
+Run `cargo test --locked --all-targets -- --nocapture` for the graph, CLI,
+concurrency and timing tests. Zed invocation tests use a local test double.
 
 ## CLI contract
 

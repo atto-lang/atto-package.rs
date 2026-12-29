@@ -3,6 +3,19 @@ use std::process::ExitCode;
 
 fn run(_input: &str, args: &[String]) -> Result<String, String> {
     use std::path::{Component, Path};
+    let root = Path::new(".");
+    match args.first().map(String::as_str) {
+        Some("lock") => {
+            if args.len() == 2 && args[1] == "--check" {
+                return atto_package::run(root, &["check".into()]);
+            }
+            return atto_package::run(root, &args[1..]);
+        }
+        Some("deps" | "why") => return atto_package::run(root, args),
+        Some("build-plan") => return atto_package::build_plan(root, &args[1..]),
+        Some("install") => return atto_package::install(root, &args[1..]),
+        _ => {}
+    }
     let [path] = args else {
         return Err("usage: atto-package MANIFEST".into());
     };

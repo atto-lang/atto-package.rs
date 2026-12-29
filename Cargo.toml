@@ -6,12 +6,7 @@ publish = false
 
 [dependencies]
 toml = "0.8.23"
-
-[dev-dependencies]
 sha2 = "0.10.9"
 flate2 = "1"
 tar = "0.4"
-
-[[example]]
-name = "lock"
-test = true
+tempfile = "3"
