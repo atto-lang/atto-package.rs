@@ -91,6 +91,12 @@ fn tree(root: &Path) -> Result<(String, Vec<u8>)> {
             }
         }
     }
+    digest(files, manifest)
+}
+fn digest(
+    files: BTreeMap<String, sha2::digest::Output<Sha256>>,
+    manifest: Option<Vec<u8>>,
+) -> Result<(String, Vec<u8>)> {
     let mut h = Sha256::new();
     h.update(b"atto-dependency-tree-v1\0");
     h.update((files.len() as u64).to_le_bytes());
@@ -104,6 +110,121 @@ fn tree(root: &Path) -> Result<(String, Vec<u8>)> {
         manifest.ok_or("E_PACKAGE_MISSING")?,
     ))
 }
+// Project an already validated Zed selection. Never unpack archives on disk.
+fn archive_tree(bytes: &[u8]) -> Result<(String, Vec<u8>)> {
+    let mut raw = Vec::new();
+    let mut decoder = flate2::bufread::GzDecoder::new(bytes);
+    let max = 8 * 1024 * 1024;
+    decoder
+        .by_ref()
+        .take(max + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > max || !decoder.into_inner().is_empty() {
+        return Err("oversize or trailing gzip data".into());
+    }
+    let mut archive = tar::Archive::new(raw.as_slice());
+    let mut files = BTreeMap::new();
+    let mut manifest = None;
+    let mut seen = BTreeSet::new();
+    for item in archive.entries().map_err(|e| e.to_string())?.raw(true) {
+        let mut entry = item.map_err(|e| e.to_string())?;
+        let kind = entry.header().entry_type();
+        let path =
+            String::from_utf8(entry.path_bytes().into_owned()).map_err(|_| "invalid tar path")?;
+        let path = if kind.is_dir() {
+            path.strip_suffix('/').unwrap_or(&path)
+        } else {
+            &path
+        };
+        if path.len() > 255
+            || !path.split('/').all(component)
+            || !seen.insert(path.to_owned())
+            || seen.len() > 4096
+        {
+            return Err("invalid or duplicate archive path".into());
+        }
+        if kind.is_dir() && entry.size() == 0 {
+            continue;
+        }
+        if !kind.is_file() || entry.size() > LIMIT as u64 {
+            return Err("unsupported archive entry".into());
+        }
+        let mut data = vec![];
+        entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if data.len() as u64 != entry.size() {
+            return Err("truncated archive entry".into());
+        }
+        files.insert(path.to_owned(), Sha256::digest(&data));
+        if path == MANIFEST {
+            manifest = Some(data)
+        }
+    }
+    let rest = archive.into_inner();
+    if rest.len() < 512 || rest.iter().any(|b| *b != 0) {
+        return Err("missing tar terminator or trailing data".into());
+    }
+    digest(files, manifest)
+}
+fn project(root: &Path, bytes: &[u8]) -> Result<BTreeMap<String, (String, String)>> {
+    let z = parse(bytes)?;
+    if z.get("version").and_then(Value::as_integer) != Some(1)
+        || z.as_table()
+            .ok_or("expected Zed table")?
+            .keys()
+            .any(|k| !matches!(k.as_str(), "package" | "version"))
+    {
+        return Err("expected package-only Zed lock v1".into());
+    }
+    let mut pins = BTreeMap::new();
+    let mut coords = BTreeSet::new();
+    let packages = z
+        .get("package")
+        .and_then(Value::as_array)
+        .ok_or("missing Zed packages")?;
+    if packages.is_empty() || packages.len() > 511 {
+        return Err("invalid Zed package count".into());
+    }
+    let dir = directory(root, "archives", false)?;
+    for p in packages {
+        let coord = (field(p, "org")?, field(p, "name")?);
+        if !coords.insert(coord)
+            || field(p, "format")? != "tar.gz"
+            || ["org", "name", "source", "vcs_tag", "vcs_commit"]
+                .iter()
+                .any(|k| field(p, k).map_or(true, |s| s.trim().is_empty()))
+        {
+            return Err("unsupported or duplicate Zed entry".into());
+        }
+        let sha = field(p, "sha256")?;
+        if sha.len() != 64
+            || !sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b"abcdef".contains(&b))
+        {
+            return Err("invalid Zed digest".into());
+        }
+        let data = read(&dir.join(format!("{sha}.tar.gz")))?;
+        if p.get("size").and_then(Value::as_integer) != Some(data.len() as i64)
+            || format!("{:x}", Sha256::digest(&data)) != sha
+        {
+            return Err(format!("archive mismatch for {coord:?}"));
+        }
+        let (digest, manifest) = archive_tree(&data)?;
+        let m = parse(&manifest)?;
+        let id = identity(&m)?;
+        let n = field(&m["package"], "name")?;
+        if field(p, "version")? != field(&m["package"], "version")?
+            || pins
+                .insert(n.into(), (format!("vendor/{}", &n[1..]), digest))
+                .is_some()
+        {
+            return Err(format!("version mismatch or duplicate Atto identity {id}"));
+        }
+    }
+    Ok(pins)
+}
+
 fn name(s: &str) -> bool {
     s.strip_prefix('@').is_some_and(|n| {
         n.split('.').count() == 3
@@ -150,7 +271,7 @@ struct Graph {
     edges: BTreeMap<String, Vec<String>>,
     records: BTreeMap<String, String>,
     order: Vec<String>,
-    checking: bool,
+    require_pins: bool,
 }
 impl Graph {
     fn visit(
@@ -228,14 +349,14 @@ impl Graph {
                     } else {
                         let (folder, expected) = match self.pins.get(key) {
                             Some(pair) => pair.clone(),
-                            None if !self.checking => {
+                            None if !self.require_pins => {
                                 (format!("vendor/{}", &key[1..]), String::new())
                             }
                             None => return Err(format!("E_PACKAGE_LOCK: {id} requires {want}")),
                         };
                         let child = directory(root, &folder, false)?;
                         let (digest, bytes) = tree(&child)?;
-                        if self.checking && digest != expected {
+                        if self.require_pins && digest != expected {
                             return Err(format!("E_PACKAGE_DIGEST: {want}"));
                         }
                         let manifest = parse(&bytes)?;
@@ -295,16 +416,17 @@ fn run(root: &Path, args: &[String]) -> Result<String> {
     let mode = args.first().map(String::as_str).unwrap_or("");
     if !matches!(
         (mode, args.len()),
-        ("print" | "check" | "deps", 1) | ("why", 2)
+        ("project" | "print" | "check" | "deps", 1) | ("why", 2)
     ) {
-        return Err("usage: lock print|check|deps|why NAME".into());
+        return Err("usage: lock project|print|check|deps|why NAME".into());
     }
     let mut g = Graph {
-        checking: mode != "print",
+        require_pins: mode != "print",
         ..Graph::default()
     };
+    let verify_lock = matches!(mode, "check" | "deps" | "why");
     let mut old = vec![];
-    if g.checking {
+    if verify_lock {
         old = read(&root.join(".atto.lock"))?;
         let lock = parse(&old)?;
         if let Some(entries) = lock.get("package") {
@@ -330,13 +452,20 @@ fn run(root: &Path, args: &[String]) -> Result<String> {
     let mut binding = String::new();
     match fs::symlink_metadata(&z) {
         Ok(_) => {
-            if !g.checking {
-                return Err("print requires a vendor-only project. Generate the projection with the package manager".into());
+            if !g.require_pins {
+                return Err(
+                    "print requires a vendor-only project. Use project with validated Zed inputs"
+                        .into(),
+                );
+            }
+            let manager = read(&z)?;
+            if mode == "project" {
+                g.pins = project(&root, &manager)?;
             }
             header = " from .zpkg.lock".into();
             binding = format!(
                 "uses = \".zpkg.lock\"\nuses_sha256 = \"{:x}\"\n",
-                Sha256::digest(read(&z)?)
+                Sha256::digest(manager)
             );
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -345,7 +474,10 @@ fn run(root: &Path, args: &[String]) -> Result<String> {
     let m = parse(&read(&root.join(MANIFEST))?)?;
     let id = identity(&m)?;
     let mut out=format!("# .atto.lock v1: generated{header}; do not edit by hand\n[lock]\nversion = \"1\"\nroot = \"{id}\"\noffline = \"true\"\n{binding}");
-    if g.checking && !old.starts_with(out.as_bytes()) {
+    if mode == "project" && binding.is_empty() {
+        return Err("missing .zpkg.lock".into());
+    }
+    if verify_lock && !old.starts_with(out.as_bytes()) {
         return Err("E_PACKAGE_LOCK: noncanonical header, stale root or manager binding".into());
     }
     g.visit(&root, &root, &m, None)?;
@@ -355,7 +487,10 @@ fn run(root: &Path, args: &[String]) -> Result<String> {
     if out.len() > LIMIT {
         return Err("lock exceeds 64 KiB".into());
     }
-    if g.checking && out.as_bytes() != old {
+    if mode == "project" && g.records.len() != g.pins.len() {
+        return Err("unreachable Zed selection".into());
+    }
+    if verify_lock && out.as_bytes() != old {
         return Err("E_PACKAGE_LOCK: stale or noncanonical .atto.lock".into());
     }
     match mode {
@@ -582,5 +717,81 @@ mod tests {
         }
         p.lock();
         p.cmd("check").unwrap();
+    }
+    fn zed(p: &Project) -> String {
+        let mut z = String::from("version=1\n");
+        for n in ["a", "b"] {
+            let data = fs::read(p.0.join(format!("vendor/test.pkg.{n}/{MANIFEST}"))).unwrap();
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                vec![],
+                flate2::Compression::default(),
+            ));
+            let mut h = tar::Header::new_ustar();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tar.append_data(&mut h, MANIFEST, data.as_slice()).unwrap();
+            let bytes = tar.into_inner().unwrap().finish().unwrap();
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            z.push_str(&format!(
+                r#"[[package]]
+org="test"
+name="{n}"
+version="1.0.0"
+source="https://registry.example.org"
+vcs_tag="v1.0.0"
+vcs_commit="artifact-sha256:{hash}"
+format="tar.gz"
+sha256="{hash}"
+size={}
+"#,
+                bytes.len()
+            ));
+            p.put(&format!("archives/{hash}.tar.gz"), bytes)
+        }
+        p.put(".zpkg.lock", &z);
+        z
+    }
+    #[test]
+    fn projection() {
+        let p = Project::new();
+        zed(&p);
+        let lock = p.cmd("project").unwrap();
+        p.put(".atto.lock", lock);
+        p.cmd("check").unwrap();
+        p.put("vendor/test.pkg.b/extra", "extra");
+        assert!(p.cmd("project").unwrap_err().contains("E_PACKAGE_DIGEST"));
+    }
+    #[test]
+    fn archive_tamper() {
+        let p = Project::new();
+        zed(&p);
+        let file = fs::read_dir(p.0.join("archives"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut data = fs::read(&file).unwrap();
+        data[5] ^= 1;
+        fs::write(file, data).unwrap();
+        assert!(p.cmd("project").unwrap_err().contains("archive mismatch"));
+    }
+    #[test]
+    fn manager_mismatch() {
+        let p = Project::new();
+        let z = zed(&p);
+        for bad in [
+            z.replace("tar.gz", "zip"),
+            z.replace("1.0.0", "2.0.0"),
+            z.replace("version=1", "version=2"),
+            z.replace("name=\"b\"", "name=\"a\""),
+        ] {
+            p.put(".zpkg.lock", bad);
+            assert!(p.cmd("project").is_err())
+        }
+        p.put(".zpkg.lock", z);
+        p.pkg(".", "app", "");
+        assert!(p.cmd("project").unwrap_err().contains("unreachable"))
     }
 }

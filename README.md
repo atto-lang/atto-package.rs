@@ -37,6 +37,7 @@ This profile is separate from the older `[project]` entry-point example above.
 | Command | Result |
 | --- | --- |
 | `lock print` | Emit a candidate vendor-only `.atto.lock` on stdout for review |
+| `lock project` | Emit a candidate projection from a validated package-only Zed v1 lock and local archives |
 | `lock check` | Verify canonical bytes, exact dependency closure and vendored content |
 | `lock deps` | Verify first, then list dependencies before consumers, including the root |
 | `lock why @acme.net.http` | Verify first, then show a shortest path to the package |
@@ -49,9 +50,21 @@ Local path dependencies remain live, including explicitly declared sibling
 directories. Their reachable versioned dependencies must still be locked.
 
 With a sibling `.zpkg.lock`, verification requires the exact manager file digest.
-The example refuses to generate that projection. A manager adapter must establish
-the mapping from resolved releases to vendor trees. Comparing digests alone
-cannot authenticate publishers or establish that mapping.
+For `project`, first validate the manager lock through Zed. Supply each pinned
+archive as `archives/<sha256>.tar.gz` and its corresponding vendor directory
+as above. The example checks each archive size and digest before reading its
+contents in memory. It obtains Atto names from the root manifests, checks
+versions and compares the resulting file tree digests with the vendored files.
+Every selected package must be reachable. Only simple tar.gz archives with
+normal files and directories are supported, up to 64 KiB compressed and
+8 MiB expanded. ZIP, extended tar headers, mixed ecosystems and wrapper
+directories are outside this profile. The archive staging layout is local
+to this example.
+
+Review the mapping and emitted lock before trusting it. The example assumes
+trusted manager inputs and does not verify publisher authority or signatures.
+Subsequent `check` calls verify the manager digest and vendor graph without
+requiring the archives again.
 
 Use a stable, trusted checkout. Filesystem checks assume no concurrent changes.
 Limits include 64 KiB per file, 4,096 entries per vendor tree, 255 bytes per tree
