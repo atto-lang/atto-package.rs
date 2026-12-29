@@ -12,6 +12,7 @@ fn run(_input: &str, args: &[String]) -> Result<String, String> {
             return atto_package::run(root, &args[1..]);
         }
         Some("deps" | "why") => return atto_package::run(root, args),
+        Some("verify-binary") => return atto_package::verify_binary(root, &args[1..]),
         Some("build-plan") => return atto_package::build_plan(root, &args[1..]),
         Some("install") => return atto_package::install(root, &args[1..]),
         _ => {}

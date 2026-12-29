@@ -28,7 +28,7 @@ Run `atto-package` from a stable, trusted project directory. The
 [package dependencies v1 target](https://github.com/atto-lang/atto-spec/blob/main/language/package-dependencies-v1.md)
 uses `.atto.pkg.toml` with a `[package]` name such as `@acme.bar.app` and
 an exact version such as `1.0.0`. This differs from the older `[project]`
-entry-point example above. The library exports `run`, `install` and `build_plan`.
+entry-point example above. The library exports `run`, `install`, `verify_binary` and `build_plan`.
 The original `cargo run --example lock --` read-only commands remain available.
 
 | atto-package arguments | Behavior |
@@ -41,7 +41,8 @@ The original `cargo run --example lock --` read-only commands remain available.
 | `install` or `install --offline` | Publish a missing vendor lock or verify the existing selection |
 | `install --zed /absolute/path/to/zed` | Run Zed validation and install the local archive selection |
 | `install --locked` or `install --frozen` | Require an existing lock. May restore missing cached objects without changing lock bytes |
-| `install --refresh` | Explicitly regenerate a lock. Include `--zed` for a Zed selection |
+| `install --refresh` | Explicitly regenerate a lock. Include `--zed` or `--trust` for a Zed selection |
+| `verify-binary TARGET LOCK.json ARCHIVE.zip` | Check a binary archive without executing it |
 | `build-plan CONFIG [BASELINE_DIR BASELINE_CONFIG]` | Compare verified input graphs and report reasons for rechecking packages |
 
 All operations are offline. Commands print results on stdout. Errors go to
@@ -56,13 +57,54 @@ Local path dependencies remain live, including explicitly declared sibling
 directories. Their reachable versioned dependencies must still be locked.
 
 For Zed, supply a trusted `.zpkg.toml`, a package-only v1 `.zpkg.lock` and
-`archives/<sha256>.tar.gz` for each package. This local staging layout belongs
-to this tool. For new or refreshed manager installations the specified
-executable runs `validate --manifest .zpkg.toml --lock .zpkg.lock --require-lock`.
-The read-only `lock project` assumes the caller already validated that selection.
-The adapter reads Atto identities from archive root manifests and requires exact
-version agreement and graph closure. It assumes trusted registry selection,
-publisher authorization and coordinate mapping. It does not verify signatures.
+`archives/<sha256>.tar.gz` for each package. The Rust adapter uses
+`zed-interfaces` to parse the manager manifest and lock, and `zed-lib` to
+check direct SemVer requirements. Atto still requires exact versions. Workspaces,
+build dependencies and non-package lock extensions are outside this profile.
+The adapter uses the same library revisions as
+[zed-cli](https://github.com/zed-pkg/zed-cli/tree/1515f641a44991a1dc6e16df518cdaa684361681).
+
+New or refreshed manager installations require at least one of the following
+options. They can be combined.
+
+- `--zed /absolute/path/to/zed` runs the trusted executable with
+  `validate --manifest .zpkg.toml --lock .zpkg.lock --require-lock`.
+  This path assumes trusted publishers and registry mappings.
+- `--trust /absolute/path/to/policy.toml` requires the caller's independent
+  publisher policy and signed metadata for every selected package. Pass this
+  option on every invocation requiring signature checks, including frozen
+  installs. The option is never inferred from project files.
+
+The policy contains one entry per approved Atto identity. Replace the example
+key with the independently verified multibase Ed25519 public key.
+
+```toml
+[package."@acme.net.http"]
+coordinate = "acme/http"
+registry = "https://registry.example.org"
+key_id = "release-1"
+public_key = "zREPLACE"
+```
+
+Supply a TOML serialization of Zed's `SignedVersionV1` at
+`archives/<sha256>.signed.toml`. This staging convention is local to Atto.
+The policy pins the manager coordinate, registry string, key ID and public
+key. Zed's signature covers the version attestation, including the archive
+digest, size, format, revision, tag and mirrors. The archive binds the Atto
+identity through its manifest. The registry string is checked separately.
+Key distribution, revocation updates and the policy's own integrity remain
+the caller's responsibility. Plain `lock check` verifies the existing lock
+and tree bytes only.
+
+### Shared archives
+
+Pass `--archive-store /absolute/existing/directory` to reuse compressed
+archives across projects within one trust domain. The installer verifies
+size and digest on each hit. A miss reads the project archive and publishes
+a verified copy without overwriting existing files. A corrupt hit fails
+closed. Signatures remain project inputs. Sharing is opt-in and only applies
+to compressed archives. Extracted objects and locks remain project-local.
+A failed installation may leave verified but unreferenced archives.
 
 The installer checks each archive's size and digest before staging regular
 files in a private temporary directory. It verifies the Atto tree digest and
@@ -80,7 +122,25 @@ against a hostile filesystem or guarantee power-loss durability. Limits include
 64 KiB per file or compressed archive, 8 MiB expanded per archive, 4,096 tree
 entries, 255 bytes per tree path, 512 packages and 64 levels including the root.
 The archive reader accepts simple tar.gz files with portable relative names.
-ZIP, extended tar headers, mixed ecosystems and wrapper directories are unsupported.
+Source ZIPs, extended tar headers, mixed ecosystems and wrapper directories are unsupported.
+
+### Binary archive verification
+
+`atto-package verify-binary TARGET LOCK.json ARCHIVE.zip` checks a Zed
+binary package against the current verified project and an independently
+trusted `BinaryArtifactLockV1` JSON file. It requires the exact manager
+coordinate, version, registry, tag, revision and target. It verifies archive
+size and digest before reading members, then checks the canonical Zed
+descriptor, sibling manifest, repository, entry points, file hashes and
+executable modes. This command accepts ordinary single-volume ZIP files
+without archive comments, explicit directory entries or symlinks. It limits
+archives to 4,096 members, 32 MiB compressed and 32 MiB expanded.
+
+The binary lock itself must be obtained through a trusted channel. This
+command does not validate attachment signatures or proof receipts, extract
+files, load code, inspect machine instructions or establish ABI compatibility.
+The result applies only to the inspected bytes. A compiler must separately
+approve its target, toolchain and execution contracts before linking.
 
 ### Build comparison
 
@@ -95,7 +155,9 @@ and [JS digest vectors](https://github.com/atto-lang/atto-source.js/pull/1132).
 The report is advisory. It never authorizes ABI compatibility or binary reuse.
 
 Run `cargo test --locked --all-targets -- --nocapture` for the graph, CLI,
-concurrency and timing tests. Zed invocation tests use a local test double.
+concurrency and timing tests. The default suite includes a Zed invocation test double and
+the pinned Rust libraries. To exercise a compiled Zed executable separately,
+run `ATTO_TEST_ZED=/absolute/path/to/zed cargo test --locked external_zed_validation -- --ignored`.
 
 ## CLI contract
 

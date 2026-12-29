@@ -134,10 +134,26 @@ pub fn install(root: &Path, args: &[String]) -> Result<String> {
     let mut locked = false;
     let mut refresh = false;
     let mut zed = None;
+    let mut policy = None;
+    let mut cache = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--offline" => (),
+            "--trust" if policy.is_none() => {
+                let path = Path::new(it.next().ok_or("missing policy path")?);
+                if !path.is_absolute() {
+                    return Err("expected absolute trust path".into());
+                }
+                policy = Some(super::parse(&read(path)?)?);
+            }
+            "--archive-store" if cache.is_none() => {
+                let path = Path::new(it.next().ok_or("missing archive store path")?);
+                if !path.is_absolute() || !fs::symlink_metadata(path).map_err(err)?.is_dir() {
+                    return Err("expected existing absolute archive store directory".into());
+                }
+                cache = Some(path);
+            }
             "--locked" | "--frozen" => locked = true,
             "--refresh" => refresh = true,
             "--zed" if zed.is_none() => {
@@ -173,26 +189,32 @@ pub fn install(root: &Path, args: &[String]) -> Result<String> {
     let manager = optional(&root.join(".zpkg.lock"))?;
     let mut command = "print";
     let mut store = None;
-    if manager.is_some() {
+    if let Some(bytes) = manager.as_deref() {
+        let manifest = read(&root.join(".zpkg.toml"))?;
+        super::zed::covers(&manifest, bytes)?;
         if let Some(exe) = zed {
-            let manifest = read(&root.join(".zpkg.toml"))?;
             validate(&root, exe)?;
             if read(&root.join(".zpkg.toml"))? != manifest
                 || optional(&root.join(".zpkg.lock"))? != manager
             {
                 return Err("Zed inputs changed during validation".into());
             }
-        } else if prior.is_none() || refresh {
-            return Err("new Zed projection requires --zed /absolute/path/to/zed".into());
+        }
+        if (prior.is_none() || refresh) && zed.is_none() && policy.is_none() {
+            return Err("new Zed installations require --zed or --trust".into());
         }
         command = "project";
         store = Some(dir(&state, "objects")?);
-    } else if zed.is_some() || optional(&root.join(".zpkg.toml"))?.is_some() {
+    } else if zed.is_some()
+        || policy.is_some()
+        || cache.is_some()
+        || optional(&root.join(".zpkg.toml"))?.is_some()
+    {
         return Err("missing .zpkg.lock".into());
     }
     if prior.is_some() && !refresh {
         let check = run(&root, &["check".into()]);
-        if check.is_ok() || manager.is_none() {
+        if (check.is_ok() && policy.is_none() && cache.is_none()) || manager.is_none() {
             return check;
         }
         // Restore only the exact manager bytes previously approved by the lock.
@@ -206,7 +228,15 @@ pub fn install(root: &Path, args: &[String]) -> Result<String> {
             return check;
         }
     }
-    let (candidate, _) = resolve(&root, &[command.into()], store.as_deref())?;
+    let (candidate, _) = resolve(
+        &root,
+        &[command.into()],
+        super::Inputs {
+            store: store.as_deref(),
+            cache,
+            policy: policy.as_ref(),
+        },
+    )?;
     if prior.is_some() && !refresh {
         if prior.as_deref() != Some(candidate.as_bytes()) {
             return Err("existing lock differs from restored graph".into());

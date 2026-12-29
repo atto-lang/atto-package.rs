@@ -10,3 +10,11 @@ sha2 = "0.10.9"
 flate2 = "1"
 tar = "0.4"
 tempfile = "3"
+zed-interfaces = { git = "https://github.com/zed-pkg/zed-interfaces.git", rev = "0c2ffa7be791a44c8aa2a69ab4b1ea87aab4729c" }
+zed-lib = { git = "https://github.com/zed-pkg/zed-lib-core.git", rev = "4509f19e1d3242226f28f842f550085864582380" }
+ed25519-dalek = "2"
+serde_json = "1"
+zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+
+[profile.dev.package.zed-interfaces]
+debug = 0

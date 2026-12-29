@@ -17,7 +17,7 @@ fn hash(bytes: &[u8]) -> String {
 }
 impl Snapshot {
     fn load(root: &Path, config: &Path) -> Result<Self> {
-        let (_, graph) = resolve(root, &["check".into()], None)?;
+        let (_, graph) = resolve(root, &["check".into()], super::Inputs::default())?;
         let bytes = read(config)?;
         let settings = parse(&bytes)?;
         for k in [

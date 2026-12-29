@@ -1,7 +1,10 @@
 //! Offline Atto dependency graphs for trusted, stable project directories.
+mod artifact;
+pub use artifact::verify_binary;
 mod plan;
 pub use plan::build_plan;
 mod install;
+mod zed;
 pub use install::install;
 use sha2::{Digest, Sha256};
 use std::{
@@ -173,54 +176,25 @@ fn archive_tree(bytes: &[u8], stage: Option<&Path>) -> Result<(String, Vec<u8>)>
     }
     digest(files, manifest)
 }
+#[derive(Clone, Copy, Default)]
+struct Inputs<'a> {
+    store: Option<&'a Path>,
+    cache: Option<&'a Path>,
+    policy: Option<&'a Value>,
+}
 fn project(
     root: &Path,
     bytes: &[u8],
-    store: Option<&Path>,
+    inputs: Inputs<'_>,
 ) -> Result<BTreeMap<String, (String, String)>> {
-    let z = parse(bytes)?;
-    if z.get("version").and_then(Value::as_integer) != Some(1)
-        || z.as_table()
-            .ok_or("expected Zed table")?
-            .keys()
-            .any(|k| !matches!(k.as_str(), "package" | "version"))
-    {
-        return Err("expected package-only Zed lock v1".into());
-    }
+    let store = inputs.store;
+    let lock = zed::selection(bytes)?;
     let mut pins = BTreeMap::new();
-    let mut coords = BTreeSet::new();
-    let packages = z
-        .get("package")
-        .and_then(Value::as_array)
-        .ok_or("missing Zed packages")?;
-    if packages.is_empty() || packages.len() > 511 {
-        return Err("invalid Zed package count".into());
-    }
-    let dir = directory(root, "archives", false)?;
-    for p in packages {
-        let coord = (field(p, "org")?, field(p, "name")?);
-        if !coords.insert(coord)
-            || field(p, "format")? != "tar.gz"
-            || ["org", "name", "source", "vcs_tag", "vcs_commit"]
-                .iter()
-                .any(|k| field(p, k).map_or(true, |s| s.trim().is_empty()))
-        {
-            return Err("unsupported or duplicate Zed entry".into());
+    for p in &lock.packages {
+        if p.format.extension() != "tar.gz" {
+            return Err("unsupported archive format".into());
         }
-        let sha = field(p, "sha256")?;
-        if sha.len() != 64
-            || !sha
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b"abcdef".contains(&b))
-        {
-            return Err("invalid Zed digest".into());
-        }
-        let data = read(&dir.join(format!("{sha}.tar.gz")))?;
-        if p.get("size").and_then(Value::as_integer) != Some(data.len() as i64)
-            || format!("{:x}", Sha256::digest(&data)) != sha
-        {
-            return Err(format!("archive mismatch for {coord:?}"));
-        }
+        let data = zed::archive(root, p, inputs.cache)?;
         let stage = store
             .map(tempfile::tempdir_in)
             .transpose()
@@ -229,16 +203,21 @@ fn project(
         let m = parse(&manifest)?;
         let id = identity(&m)?;
         let n = field(&m["package"], "name")?;
+        if p.version != field(&m["package"], "version")? || pins.contains_key(n) {
+            return Err(format!("version mismatch or duplicate Atto identity {id}"));
+        }
+        if let Some(policy) = inputs.policy {
+            zed::verify(policy, root, n, p)?
+        }
+        if let Some(dir) = inputs.cache {
+            zed::cache(dir, p, &data)?
+        }
         let folder = if let (Some(store), Some(stage)) = (store, stage) {
             install::publish_object(store, stage, &digest)?
         } else {
             format!("vendor/{}", &n[1..])
         };
-        if field(p, "version")? != field(&m["package"], "version")?
-            || pins.insert(n.into(), (folder, digest)).is_some()
-        {
-            return Err(format!("version mismatch or duplicate Atto identity {id}"));
-        }
+        pins.insert(n.into(), (folder, digest));
     }
     Ok(pins)
 }
@@ -431,9 +410,9 @@ deps = "{edges}"
 }
 /// Read-only graph inspection and candidate generation.
 pub fn run(root: &Path, args: &[String]) -> Result<String> {
-    resolve(root, args, None).map(|(output, _)| output)
+    resolve(root, args, Inputs::default()).map(|(output, _)| output)
 }
-fn resolve(root: &Path, args: &[String], store: Option<&Path>) -> Result<(String, Graph)> {
+fn resolve(root: &Path, args: &[String], inputs: Inputs<'_>) -> Result<(String, Graph)> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let mode = args.first().map(String::as_str).unwrap_or("");
     if !matches!(
@@ -482,7 +461,7 @@ fn resolve(root: &Path, args: &[String], store: Option<&Path>) -> Result<(String
             }
             let manager = read(&z)?;
             if mode == "project" {
-                g.pins = project(&root, &manager, store)?;
+                g.pins = project(&root, &manager, inputs)?;
             }
             header = " from .zpkg.lock".into();
             binding = format!(
@@ -833,7 +812,7 @@ size={}
     #[cfg(unix)]
     fn validator(p: &Project) -> Vec<String> {
         use std::os::unix::fs::PermissionsExt;
-        p.put(".zpkg.toml", "[package]");
+        p.put(".zpkg.toml", "[package]\norg='test'\nname='app'\nversion='1.0.0'\n[package.repository]\nvcs='git'\nurl='https://github.com/test/app'\n[dependencies]\n'test/a'='1.0.0'\n");
         p.put("fake-zed","#!/bin/sh\ntest \"$*\" = 'validate --manifest .zpkg.toml --lock .zpkg.lock --require-lock' && test ! -e reject\n");
         let exe = p.0.join("fake-zed");
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
@@ -845,8 +824,8 @@ size={}
         let p = Project::new();
         zed(&p);
         let args = validator(&p);
-        fs::rename(p.0.join("vendor"), p.0.join("old")).unwrap();
         assert!(install(&p.0, &[]).is_err());
+        fs::rename(p.0.join("vendor"), p.0.join("old")).unwrap();
         p.put("reject", "");
         assert!(install(&p.0, &args).is_err());
         assert!(!p.0.join(".atto.lock").exists());
@@ -896,5 +875,228 @@ size={}
         args.push("--refresh".into());
         assert!(install(&p.0, &args).unwrap_err().contains("already locked"));
         assert_eq!(before, fs::read(p.0.join(".atto.lock")).unwrap());
+    }
+    fn signed_inputs(p: &Project) -> Vec<String> {
+        use ed25519_dalek::{Signer, SigningKey};
+        use zed_interfaces::signing::{
+            encode_multibase_base58btc, DetachedSignatureV1, SignedVersionV1, VersionAttestationV1,
+            SIGNED_VERSION_SCHEMA_V1,
+        };
+        let key = SigningKey::from_bytes(&[23; 32]);
+        let public = encode_multibase_base58btc(&key.verifying_key().to_bytes());
+        let original = zed(p);
+        let mut lock = zed::selection(original.as_bytes()).unwrap();
+        let mut policy = String::new();
+        for item in &mut lock.packages {
+            item.signed_by = Some("testkey".into());
+            item.signing_key = Some(public.clone());
+            let mut metadata = SignedVersionV1 {
+                schema: SIGNED_VERSION_SCHEMA_V1.into(),
+                payload: VersionAttestationV1 {
+                    org: item.org.clone(),
+                    name: item.name.clone(),
+                    version: item.version.clone(),
+                    sha256: item.sha256.clone(),
+                    size: item.size,
+                    format: item.format,
+                    vcs_tag: item.vcs_tag.clone(),
+                    vcs_commit: item.vcs_commit.clone().unwrap(),
+                    published_at: "2026-12-01T00:00:00Z".into(),
+                    mirrors: vec![],
+                },
+                signatures: vec![],
+            };
+            let sig = key.sign(&metadata.preimage().unwrap());
+            metadata
+                .signatures
+                .push(DetachedSignatureV1::new("testkey", &sig.to_bytes()));
+            p.put(
+                &format!("archives/{}.signed.toml", item.sha256),
+                toml::to_string(&metadata).unwrap(),
+            );
+            policy+=&format!("[package.'@test.pkg.{}']\ncoordinate='{}'\nregistry='{}'\nkey_id='testkey'\npublic_key='{public}'\n",item.name,item.full_name(),item.source);
+        }
+        p.put(".zpkg.lock", lock.to_toml_string().unwrap());
+        p.put(".zpkg.toml","[package]\norg='test'\nname='app'\nversion='1.0.0'\n[package.repository]\nvcs='git'\nurl='https://github.com/test/app'\n[dependencies]\n'test/a'='1.0.0'\n");
+        p.put("policy.toml", policy);
+        vec![
+            "--trust".into(),
+            p.0.join("policy.toml").display().to_string(),
+        ]
+    }
+    #[test]
+    fn verify_authority_on_warm_cache() {
+        let p = Project::new();
+        let args = signed_inputs(&p);
+        install(&p.0, &args).unwrap();
+        let before = fs::read(p.0.join(".atto.lock")).unwrap();
+        let policy = fs::read_to_string(p.0.join("policy.toml")).unwrap();
+        for bad in [
+            policy.replace("registry.example", "wrong.example"),
+            policy.replace("test/a", "test/c"),
+            policy.replace("testkey", "other"),
+            policy.replace("public_key='z", "public_key='z1"),
+        ] {
+            p.put("policy.toml", bad);
+            assert!(install(&p.0, &args).is_err())
+        }
+        p.put("policy.toml", policy);
+        let lock = zed::selection(&fs::read(p.0.join(".zpkg.lock")).unwrap()).unwrap();
+        let meta =
+            p.0.join(format!("archives/{}.signed.toml", lock.packages[1].sha256));
+        let original = fs::read_to_string(&meta).unwrap();
+        fs::write(&meta, original.replace("2026-12-01", "2026-12-02")).unwrap();
+        assert!(install(&p.0, &args)
+            .unwrap_err()
+            .contains("invalid publisher signature"));
+        assert_eq!(before, fs::read(p.0.join(".atto.lock")).unwrap())
+    }
+    #[test]
+    fn archive_reuse() {
+        let first = Project::new();
+        let second = Project::new();
+        let store = tempfile::tempdir().unwrap();
+        for p in [&first, &second] {
+            let mut args = signed_inputs(p);
+            args.extend(["--archive-store".into(), store.path().display().to_string()]);
+            if p.0 == second.0 {
+                for f in fs::read_dir(p.0.join("archives")).unwrap() {
+                    let file = f.unwrap().path();
+                    if file.extension().unwrap() == "gz" {
+                        fs::remove_file(file).unwrap()
+                    }
+                }
+            }
+            install(&p.0, &args).unwrap();
+            p.cmd("check").unwrap();
+            if p.0 == second.0 {
+                let path = fs::read_dir(store.path())
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                fs::write(path, "bad").unwrap();
+                assert!(install(&p.0, &args)
+                    .unwrap_err()
+                    .contains("archive mismatch"))
+            }
+        }
+    }
+    #[test]
+    fn native_coverage() {
+        let p = Project::new();
+        signed_inputs(&p);
+        let file = p.0.join(".zpkg.toml");
+        let good = fs::read_to_string(&file).unwrap();
+        fs::write(file, good.replace("'test/a'='1.0.0'", "'test/a'='2.0.0'")).unwrap();
+        assert!(install(&p.0, &[])
+            .unwrap_err()
+            .contains("requirement mismatch"));
+        assert!(!p.0.join(".atto.lock").exists())
+    }
+
+    #[test]
+    fn unknown_manager_extensions_are_rejected() {
+        let p = Project::new();
+        let lock = zed(&p);
+        assert!(zed::selection(format!("metadata='other'\n{lock}").as_bytes()).is_err());
+        assert!(zed::selection(format!("{lock}unexpected=1\n").as_bytes()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires ATTO_TEST_ZED pointing at a compiled zed-cli"]
+    fn external_zed_validation() {
+        let p = Project::new();
+        let mut args = signed_inputs(&p);
+        let exe = std::env::var("ATTO_TEST_ZED").unwrap();
+        args.extend(["--zed".into(), exe.clone()]);
+        install(&p.0, &args).unwrap();
+        p.cmd("check").unwrap();
+        let before = fs::read(p.0.join(".atto.lock")).unwrap();
+        let path = p.0.join(".zpkg.toml");
+        let manifest = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("unsupported_key=1\n{manifest}")).unwrap();
+        assert!(install(&p.0, &args)
+            .unwrap_err()
+            .contains("zed validate failed"));
+        assert_eq!(before, fs::read(p.0.join(".atto.lock")).unwrap());
+    }
+    #[test]
+    fn binary_bound_to_source_and_target() {
+        use std::io::{Cursor, Write};
+        use zed_interfaces::binary_artifact::{
+            BinaryArtifactLockV1 as Pin, BinaryArtifactManifestV1 as Descriptor,
+        };
+        let p = Project::new();
+        let args = signed_inputs(&p);
+        install(&p.0, &args).unwrap();
+        let selection = zed::selection(&fs::read(p.0.join(".zpkg.lock")).unwrap()).unwrap();
+        let source = selection.find("test", "a").unwrap();
+        let hash = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+        let manifest=b"[package]\norg='test'\nname='a'\nversion='1.0.0'\n[package.repository]\nvcs='git'\nurl='https://github.com/test/a'\n[bin]\ntool='bin/tool'\n";
+        let tool = b"test data";
+        let target = "x86_64-unknown-linux-gnu";
+        let descriptor:Descriptor=serde_json::from_value(serde_json::json!({
+ "schema":Descriptor::SCHEMA_V1,"package":{"org":"test","name":"a","version":"1.0.0"},
+ "platform":{"os":"linux","arch":"x86_64","target":target},
+ "package_manifest":".zpkg.toml","expanded_size":manifest.len()+tool.len(),
+ "files":[{"path":".zpkg.toml","size":manifest.len(),"sha256":hash(manifest),"executable":false},
+ {"path":"bin/tool","size":tool.len(),"sha256":hash(tool),"executable":true}],
+ "entrypoints":{"tool":"bin/tool"},
+ "source":{"repository":"https://github.com/test/a","vcs_tag":source.vcs_tag,"vcs_commit":source.vcs_commit}
+ })).unwrap();
+        let json = descriptor.canonical_json_bytes().unwrap();
+        let make = |body: &[u8]| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (file, data, mode) in [
+                ("pkg/.zpkg-binary.json", json.as_slice(), 0o644),
+                ("pkg/.zpkg.toml", manifest.as_slice(), 0o644),
+                ("pkg/bin/tool", body, 0o755),
+            ] {
+                zip.start_file(
+                    file,
+                    zip::write::SimpleFileOptions::default().unix_permissions(mode),
+                )
+                .unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let archive = make(tool);
+        let mut pin = Pin {
+            schema: Pin::SCHEMA_V1.into(),
+            package: descriptor.package,
+            platform: descriptor.platform,
+            format: descriptor.format,
+            sha256: hash(&archive),
+            size: archive.len() as u64,
+            descriptor_sha256: hash(&json),
+            registry: source.source.clone(),
+            download_url: None,
+            source: descriptor.source,
+            attachments: vec![],
+        };
+        let check = |target: &str, pin: &Pin, data: &[u8]| {
+            p.put("binary.json", serde_json::to_vec(pin).unwrap());
+            p.put("tool.zip", data);
+            verify_binary(
+                &p.0,
+                &[
+                    target.into(),
+                    p.0.join("binary.json").display().to_string(),
+                    p.0.join("tool.zip").display().to_string(),
+                ],
+            )
+        };
+        check(target, &pin, &archive).unwrap();
+        assert!(check("other", &pin, &archive).is_err());
+        let changed = make(b"fake data");
+        assert!(check(target, &pin, &changed).is_err());
+        pin.sha256 = hash(&changed);
+        pin.size = changed.len() as u64;
+        assert!(check(target, &pin, &changed)
+            .unwrap_err()
+            .contains("binary file mismatch"));
     }
 }
