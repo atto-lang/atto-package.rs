@@ -23,7 +23,42 @@ Run the tests with `cargo test --locked`.
 
 ## Current scope
 
-This is local package admission. Dependency resolution, registries and lockfiles are future work.
+The main binary validates local entry points. A separate Rust example exercises the
+[package dependencies v1 target](https://github.com/atto-lang/atto-spec/blob/main/language/package-dependencies-v1.md)
+for offline library graphs.
+
+### Offline lock example
+
+Build with `cargo build --locked --example lock`. Run the resulting executable from
+a stable project directory containing a trusted `.atto.pkg.toml` with a
+`[package]` name such as `@acme.bar.app` and an exact version such as `1.0.0`.
+This profile is separate from the older `[project]` entry-point example above.
+
+| Command | Result |
+| --- | --- |
+| `lock print` | Emit a candidate vendor-only `.atto.lock` on stdout for review |
+| `lock check` | Verify canonical bytes, exact dependency closure and vendored content |
+| `lock deps` | Verify first, then list dependencies before consumers, including the root |
+| `lock why @acme.net.http` | Verify first, then show a shortest path to the package |
+
+For example, declare `"@acme.net.http" = "1.4.2"` under `[dependencies]` and
+place that library in `vendor/acme.net.http/` with its own manifest. Review
+the output of `print` before saving it as `.atto.lock`. The vendor-only header
+omits " from .zpkg.lock". Verification accepts custom canonical vendor folders.
+Local path dependencies remain live, including explicitly declared sibling
+directories. Their reachable versioned dependencies must still be locked.
+
+With a sibling `.zpkg.lock`, verification requires the exact manager file digest.
+The example refuses to generate that projection. A manager adapter must establish
+the mapping from resolved releases to vendor trees. Comparing digests alone
+cannot authenticate publishers or establish that mapping.
+
+Use a stable, trusted checkout. Filesystem checks assume no concurrent changes.
+Limits include 64 KiB per file, 4,096 entries per vendor tree, 255 bytes per tree
+path, 512 packages and 64 levels including the root. Folder components use the
+portable ASCII tree alphabet. No downloads, installation, compilation or
+modification of project files occur. Run `cargo test --locked` for the example
+and entry-point tests.
 
 ## Input limits
 
