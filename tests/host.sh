@@ -82,3 +82,42 @@ for command in lock deps why install verify-binary build-plan verify-receipts co
     grep -Fxq 'expected .atto.pkg.toml' "$root/error"
     test ! -e "$root/entered"
 done
+
+# The service consumes its framed input directly. The manager must forward
+# the two action arguments verbatim, without a per-call length or stdin reads.
+cat > "$root/helper" <<'END'
+#!/bin/sh
+set -eu
+touch "$5/entered"
+test "$#" = 7
+test "$1 $2 $3 $6 $7" = 'regular math math serve-bytes sum'
+test "$4" = "$(printf '%064d' 0)"
+exec cat
+END
+service() {
+    profile=$1
+    package=$2
+    digest=$3
+    shift 3
+    target/debug/atto-package "$root/.atto.pkg.toml" --profile "$profile" \
+        --allow-native "$package" "$digest" --host "$root/helper" "$root" serve-bytes "$@"
+}
+reject_service() {
+    status=0
+    service "$@" < "$root/input" > "$root/out" 2> "$root/error" || status=$?
+    test "$status" = 2
+    test ! -s "$root/out"
+    test ! -e "$root/entered"
+}
+reject_service tenant math "$hash" sum
+reject_service regular math "$hash"
+reject_service regular math "$hash" sum 4
+reject_service regular other "$hash" sum
+reject_service regular math "$(printf '%064d' 1)" sum
+reject_service regular math bad sum
+for symbol in '' '9sum' 'Sum' 'bad-name' '../sum' 'sum other' "$(printf '%064d' 0 | tr 0 a)"; do
+    reject_service regular math "$hash" "$symbol"
+done
+service regular math "$hash" sum < "$root/input" > "$root/out"
+test -e "$root/entered"
+cmp "$root/input" "$root/out"

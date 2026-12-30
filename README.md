@@ -385,3 +385,10 @@ For a borrowed byte input, replace the final call arguments with
 The canonical decimal count ranges from 0 to 16777216. The manager admits the
 graph before passing stdin to the pinned helper, which checks the frame
 before loading the library. Apply a host deadline across the whole process.
+
+For a persistent worker, use `serve-bytes SYMBOL` after the same trusted
+`--host HELPER STORE` arguments. The manager admits the manifest and grant
+once per worker, then replaces itself with the helper. Keep inputs immutable
+until shutdown. Revoke by stopping the process and require fresh admission
+for any replacement. Only regular hosts can start a worker. Use the updated
+atto-native-deps-abi.c helper and its length-prefixed byte protocol.
