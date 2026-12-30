@@ -21,6 +21,11 @@ main src/main.atto
 
 Run the tests with `cargo test --locked`.
 
+## Native host manifest validation
+Local graph preview accepts [dependencies] entries mapping names to strict subdirectories containing .atto.pkg.toml. Maximum 32 levels and 128 manifests. Unknown top-level sections fail closed. Use a read-only project snapshot.
+
+A [native] entry maps one package name to its lowercase SHA-256 string. The default and --profile tenant deny native declarations throughout the graph. A host may pass MANIFEST --profile regular --allow-native NAME SHA256 with an independently trusted digest. Every declaration must match. This validates declarations only. The ABI installer verifies artifact bytes.
+
 ## Offline package graphs
 
 Build with `cargo build --locked` using Rust 1.89 or later for file locking.
@@ -357,3 +362,26 @@ This documentation does not independently establish
 feature availability or backend parity.
 
 <!-- atto-cli-bootstrap:end -->
+
+### Trusted Linux host
+
+After building atto-native-deps-abi.c PR 1, use its absolute build/pinned
+path and a private absolute store path. The host controls all command arguments.
+Never let a tenant invoke this command. Use a trusted digest for the current
+target. An immutable project graph is checked again before each invocation.
+
+```sh
+atto-package .atto.pkg.toml --profile regular --allow-native math "$hash" --host "$helper" "$store" install build/math.so
+atto-package .atto.pkg.toml --profile regular --allow-native math "$hash" --host "$helper" "$store" call maximum 42 6
+```
+
+Linux native dispatch replaces the launcher with the admitted helper using
+exec. The supervising caller can cancel the active helper by PID and must
+wait for termination. This does not undo side effects or manage independent
+processes created by a library. Other systems reject this host mode.
+
+For a borrowed byte input, replace the final call arguments with
+`call-bytes SYMBOL LENGTH` and pipe exactly LENGTH bytes followed by EOF.
+The canonical decimal count ranges from 0 to 16777216. The manager admits the
+graph before passing stdin to the pinned helper, which checks the frame
+before loading the library. Apply a host deadline across the whole process.
