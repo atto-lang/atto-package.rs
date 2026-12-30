@@ -107,7 +107,11 @@ pub fn execute(args: &[String]) -> Result<u8, String> {
         [op, _] if op == "install" => {}
         [op, symbol, a, b] if op == "call" && identifier(symbol)
             && a.parse::<i64>().is_ok() && b.parse::<i64>().is_ok() => {}
-        _ => return Err("expected install FILE or call SYMBOL I64 I64".into()),
+        [op, symbol, length] if op == "call-bytes" && identifier(symbol)
+            && length.bytes().all(|c| c.is_ascii_digit())
+            && (length == "0" || !length.starts_with('0'))
+            && length.parse::<u32>().is_ok_and(|n| n <= 16 * 1024 * 1024) => {}
+        _ => return Err("expected install FILE, call SYMBOL I64 I64 or call-bytes SYMBOL LENGTH".into()),
     }
     crate::run("", &args[..6])?;
     let mut command = std::process::Command::new(helper);

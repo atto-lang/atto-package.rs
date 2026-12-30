@@ -159,3 +159,9 @@ Linux native dispatch replaces the launcher with the admitted helper using
 exec. The supervising caller can cancel the active helper by PID and must
 wait for termination. This does not undo side effects or manage independent
 processes created by a library. Other systems reject this host mode.
+
+For a borrowed byte input, replace the final call arguments with
+`call-bytes SYMBOL LENGTH` and pipe exactly LENGTH bytes followed by EOF.
+The canonical decimal count ranges from 0 to 16777216. The manager admits the
+graph before passing stdin to the pinned helper, which checks the frame
+before loading the library. Apply a host deadline across the whole process.
