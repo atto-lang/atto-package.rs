@@ -2,6 +2,28 @@ mod input;
 mod native;
 use std::process::ExitCode;
 
+// Only the CLI dispatches subcommands. The native host calls run directly
+// so it always validates a manifest and its complete grant.
+fn cli(args: &[String]) -> Result<String, String> {
+    use std::path::Path;
+    let root = Path::new(".");
+    match args.first().map(String::as_str) {
+        Some("lock") => {
+            if args.len() == 2 && args[1] == "--check" {
+                return atto_package::run(root, &["check".into()]);
+            }
+            atto_package::run(root, &args[1..])
+        }
+        Some("deps" | "why") => atto_package::run(root, args),
+        Some("compile-pinned") => atto_package::compile_pinned(root, &args[1..]),
+        Some("verify-receipts") => atto_package::verify_receipts(root, &args[1..]),
+        Some("verify-binary") => atto_package::verify_binary(root, &args[1..]),
+        Some("build-plan") => atto_package::build_plan(root, &args[1..]),
+        Some("install") => atto_package::install(root, &args[1..]),
+        _ => run("", args),
+    }
+}
+
 fn run(_input: &str, args: &[String]) -> Result<String, String> {
     use std::path::{Component, Path};
     let [path, options @ ..] = args else {
@@ -92,7 +114,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    let result = run("", &args);
+    let result = cli(&args);
     match result {
         Ok(output) => {
             use std::io::Write;

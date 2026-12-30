@@ -1,0 +1,45 @@
+name: Native package consumption
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  native-packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "1"
+      MALLOC_CONF: "dirty_decay_ms:0,muzzy_decay_ms:0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build pinned external test tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          fetch_source() {
+            local dest="$RUNNER_TEMP/$1"
+            git init -q "$dest"
+            git -C "$dest" fetch --depth=1 "https://github.com/$2.git" "$3"
+            git -C "$dest" checkout --detach FETCH_HEAD
+            test "$(git -C "$dest" rev-parse HEAD)" = "$3"
+          }
+          fetch_source compiler atto-lang/atto-source.rs f95b1820c78f3fc780e398239d2b475adb968749
+          fetch_source zed zed-pkg/zed-cli 1515f641a44991a1dc6e16df518cdaa684361681
+          fetch_source proofs atto-lang/atto-formal-verification a55748f85a4b38d153f5c0fd2f11df16adfb2aee
+          cargo build --locked --manifest-path "$RUNNER_TEMP/compiler/native/Cargo.toml" --bin oresc --target-dir "$RUNNER_TEMP/native-build"
+          cargo build --locked --manifest-path "$RUNNER_TEMP/zed/Cargo.toml" --bin zed --target-dir "$RUNNER_TEMP/zed-build"
+      - name: Test package resolution, native linking and proof replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ATTO_TEST_ORESC="$RUNNER_TEMP/native-build/debug/oresc"
+          export ATTO_TEST_ZED="$RUNNER_TEMP/zed-build/debug/zed"
+          cargo build --locked
+          cargo test --locked --all-targets -- --include-ignored
+          bash tests/replay.sh "$RUNNER_TEMP/proofs/experiments" target/debug/atto-package

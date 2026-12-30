@@ -71,3 +71,14 @@ done
 test ! -e "$root/entered"
 bytes regular 4 < "$root/input"
 cmp "$root/input" "$root/received"
+
+# The first argument of a host request must always identify a manifest.
+# Subcommands belong exclusively to normal CLI dispatch.
+rm "$root/entered"
+for command in lock deps why install verify-binary build-plan verify-receipts compile-pinned; do
+    status=0
+    target/debug/atto-package "$command" --profile regular --allow-native math "$hash" --host "$root/helper" "$root" call-bytes sum 4 < "$root/input" 2>"$root/error" || status=$?
+    test "$status" = 2
+    grep -Fxq 'expected .atto.pkg.toml' "$root/error"
+    test ! -e "$root/entered"
+done
