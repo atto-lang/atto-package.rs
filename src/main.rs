@@ -20,11 +20,11 @@ fn cli(args: &[String]) -> Result<String, String> {
         Some("verify-binary") => atto_package::verify_binary(root, &args[1..]),
         Some("build-plan") => atto_package::build_plan(root, &args[1..]),
         Some("install") => atto_package::install(root, &args[1..]),
-        _ => run("", args),
+        _ => run(None, args),
     }
 }
 
-fn run(_input: &str, args: &[String]) -> Result<String, String> {
+fn run(pins: Option<native::Pins>, args: &[String]) -> Result<String, String> {
     use std::path::{Component, Path};
     let [path, options @ ..] = args else {
         return Err("usage: atto-package MANIFEST".into());
@@ -49,7 +49,7 @@ fn run(_input: &str, args: &[String]) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     let parsed = text.parse::<toml::Value>().map_err(|e| e.to_string())?;
-    native::admit(&root, &parsed, options)?;
+    native::admit(&root, &parsed, options, pins)?;
     let required = |table: &str, key: &str| {
         parsed
             .get(table)
@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn example() {
         assert_eq!(
-            run("", &["examples/demo/.atto.pkg.toml".to_owned()]).unwrap(),
+            run(None, &["examples/demo/.atto.pkg.toml".to_owned()]).unwrap(),
             "example 0.1.0\nmain src/main.atto\n"
         );
     }
