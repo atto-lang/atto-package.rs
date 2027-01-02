@@ -1,5 +1,5 @@
 use crate::input;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use toml::Value;
 
@@ -9,11 +9,17 @@ fn identifier(s: &str) -> bool {
     })
 }
 
+pub type Pins = BTreeMap<String, String>;
+
+fn digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
 struct Graph<'a> {
     root: &'a Path,
-    grant: Option<(&'a str, &'a str)>,
+    pins: Pins,
     seen: HashSet<PathBuf>,
-    found: bool,
+    declared: HashSet<String>,
 }
 
 impl Graph<'_> {
@@ -35,12 +41,17 @@ impl Graph<'_> {
             }
         }
         if let Some(native) = doc.get("native") {
-            let (name, hash) = self.grant.ok_or("native access denied")?;
             let entries = native.as_table().ok_or("invalid native table")?;
-            if entries.len() != 1 || entries.get(name).and_then(Value::as_str) != Some(hash) {
-                return Err("native package or digest denied".into());
+            if entries.is_empty() || self.pins.is_empty() {
+                return Err("native access denied".into());
             }
-            self.found = true;
+            for (name, value) in entries {
+                let expected = self.pins.get(name).ok_or("unapproved native package")?;
+                if value.as_str() != Some(expected.as_str()) {
+                    return Err("native package or digest denied".into());
+                }
+                self.declared.insert(name.clone());
+            }
         }
         if let Some(deps) = doc.get("dependencies") {
             let deps = deps.as_table().ok_or("invalid dependencies")?;
@@ -73,22 +84,30 @@ impl Graph<'_> {
     }
 }
 
-pub fn admit(root: &Path, manifest: &Value, args: &[String]) -> Result<(), String> {
-    let grant = match args {
-        [] => None,
-        [flag, p] if flag == "--profile" && (p == "tenant" || p == "regular") => None,
+pub fn admit(root: &Path, manifest: &Value, args: &[String], pins: Option<Pins>) -> Result<(), String> {
+    let approved = match args {
+        [] if pins.is_none() => Pins::new(),
+        [flag, p] if pins.is_none() && flag == "--profile" && (p == "tenant" || p == "regular") => Pins::new(),
         [flag, p, allow, name, hash]
             if flag == "--profile" && p == "regular" && allow == "--allow-native"
-                && identifier(name) && hash.len() == 64
-                && hash.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) =>
+                && identifier(name) && digest(hash) =>
         {
-            Some((name.as_str(), hash.as_str()))
+            match pins {
+                Some(set) if set.get(name) == Some(hash) => set,
+                Some(_) => return Err("native grant does not match lock".into()),
+                None => Pins::from([(name.clone(), hash.clone())]),
+            }
         }
         _ => return Err("invalid native grant or profile".into()),
     };
-    let mut graph = Graph { root, grant, found: false, seen: HashSet::new() };
+    let mut graph = Graph {
+        root,
+        pins: approved,
+        declared: HashSet::new(),
+        seen: HashSet::new(),
+    };
     graph.visit(root, manifest, 0)?;
-    if grant.is_some() && !graph.found {
+    if graph.declared.len() != graph.pins.len() {
         return Err("native grant has no declaration".into());
     }
     Ok(())
@@ -103,8 +122,13 @@ pub fn execute(args: &[String]) -> Result<u8, String> {
     if profile != "regular" || !Path::new(helper).is_absolute() || !Path::new(store).is_absolute() {
         return Err("regular profile and absolute host paths required".into());
     }
+    let mut pins = None;
     let action = match action {
-        [flag, ..] if flag == "--native-lock" => buffer_action(action, name, hash)?,
+        [flag, ..] if flag == "--native-lock" => {
+            let (request, approved) = buffer_action(action, name, hash)?;
+            pins = Some(approved);
+            request
+        }
         [op, _] if op == "install" => action,
         [op, symbol] if op == "serve-bytes" && identifier(symbol) => action,
         [op, symbol, a, b] if op == "call" && identifier(symbol)
@@ -113,7 +137,7 @@ pub fn execute(args: &[String]) -> Result<u8, String> {
             && canonical_length(length) => action,
         _ => return Err("expected install, call, call-bytes, serve-bytes or --native-lock".into()),
     };
-    crate::run("", &args[..6])?;
+    crate::run(pins, &args[..6])?;
     let mut command = std::process::Command::new(helper);
     command.env_clear()
         .args([profile, name, name, hash, store])
@@ -133,7 +157,7 @@ pub fn execute(args: &[String]) -> Result<u8, String> {
 
 // Trusted, immutable operator input. A matching project declaration alone
 // cannot authorize a symbol, a binary or a different machine architecture.
-fn buffer_action<'a>(action: &'a [String], name: &str, hash: &str) -> Result<&'a [String], String> {
+fn buffer_action<'a>(action: &'a [String], name: &str, hash: &str) -> Result<(&'a [String], Pins), String> {
     let [flag, path, rest @ ..] = action else {
         return Err("missing buffer lock".into());
     };
@@ -149,18 +173,37 @@ fn buffer_action<'a>(action: &'a [String], name: &str, hash: &str) -> Result<&'a
     let file = input::open_file(path).map_err(|e| e.to_string())?;
     let text = input::text(file, 64 * 1024).map_err(|e| e.to_string())?;
     let parsed = text.parse::<Value>().map_err(|_| "invalid native lock")?;
-    let table = parsed.as_table().ok_or("invalid native lock")?;
-    let field = |key: &str| table.get(key).and_then(Value::as_str);
+    // A single record remains the original closed schema. A multi-module
+    // lock must exactly match the union of [native] entries across the graph.
+    let records = match parsed.get("modules") {
+        None => std::slice::from_ref(&parsed),
+        Some(Value::Array(records)) if (2..=128).contains(&records.len())
+            && parsed.as_table().is_some_and(|t| t.len() == 2)
+            && parsed.get("schema_version").and_then(Value::as_str) == Some("1") => records.as_slice(),
+        _ => return Err("invalid native module list".into()),
+    };
+    let mut approved = Pins::new();
     let target = format!("linux-{}", std::env::consts::ARCH);
-    let export = field("symbol").ok_or("missing native symbol")?;
-    if table.len() != 6 || field("abi") != Some("1.2")
-        || field("package") != Some(name) || field("sha256") != Some(hash)
-        || field("target") != Some(target.as_str()) || field("signature") != Some("bytes->bytes")
-        || !identifier(export) || symbol.is_some_and(|s| s != export)
-    {
-        return Err("native lock mismatch".into());
+    for record in records {
+        let table = record.as_table().ok_or("invalid native lock")?;
+        let field = |key: &str| table.get(key).and_then(Value::as_str);
+        let package = field("package").ok_or("missing native package")?;
+        let pin = field("sha256").ok_or("missing native digest")?;
+        let export = field("symbol").ok_or("missing native symbol")?;
+        if table.len() != 6 || field("abi") != Some("1.2")
+            || field("target") != Some(target.as_str()) || field("signature") != Some("bytes->bytes")
+            || !identifier(package) || !digest(pin) || !identifier(export)
+            || (package == name && (pin != hash || symbol.is_some_and(|s| s != export)))
+        {
+            return Err("native lock mismatch".into());
+        }
+        if approved.insert(package.to_owned(), pin.to_owned()).is_some() {
+            return Err("duplicate native package".into());
+        }
     }
-    Ok(rest)
+    // Dispatch forwards only the selected grant and its checked operation.
+    // The remaining pins authorize graph declarations, never extra calls.
+    Ok((rest, approved))
 }
 
 fn canonical_length(n: &str) -> bool {

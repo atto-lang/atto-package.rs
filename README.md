@@ -426,3 +426,37 @@ without a lock is rejected. Supply exactly 0 through 16777216 input bytes
 and EOF. Require successful exit and a single little-endian u32 length
 followed by exactly that many bytes (up to 1048576). Apply a host deadline
 and reap the process on cancellation. This is separate from serve-bytes.
+
+### Multiple locked buffer packages
+
+For two through 128 modules the same operator lock can contain a version
+and a list of full records. Each record has the six fields above.
+
+```toml
+schema_version = "1"
+
+[[modules]]
+package = "reverse"
+target = "linux-x86_64"
+abi = "1.2"
+sha256 = "REPLACE_WITH_REVERSE_DIGEST"
+symbol = "reverse_blocking"
+signature = "bytes->bytes"
+
+[[modules]]
+package = "bits_codec"
+target = "linux-x86_64"
+abi = "1.2"
+sha256 = "REPLACE_WITH_CODEC_DIGEST"
+symbol = "invert_blocking"
+signature = "bytes->bytes"
+```
+
+Every package must appear exactly once in the lock. Its digest must agree
+with every declaration across the root and local dependencies. Missing or
+unused records, conflicting pins and malformed records reject the entire
+request. For each install or call, supply only the selected package and
+digest to --allow-native. The worker receives just that grant. Switching
+exports or packages requires a new admission. Legacy calls and the
+single-record lock keep the original single-package restriction. A tenant
+cannot use either lock format.
