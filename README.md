@@ -392,3 +392,37 @@ once per worker, then replaces itself with the helper. Keep inputs immutable
 until shutdown. Revoke by stopping the process and require fresh admission
 for any replacement. Only regular hosts can start a worker. Use the updated
 atto-native-deps-abi.c helper and its length-prefixed byte protocol.
+
+### Linux buffer-returning modules
+
+For an ABI 1.2 one-shot buffer call the trusted regular host supplies an
+absolute, immutable native lock, separate from the vendor dependency lock.
+Keep the manifest, lock and store under host control. The manifest still
+needs the exact digest under [native]. The lock has exactly six strings.
+Use the current host architecture (x86_64 or aarch64 in the test matrix).
+
+```toml
+package = "reverse"
+target = "linux-x86_64"
+abi = "1.2"
+sha256 = "REPLACE_WITH_APPROVED_LOWERCASE_SHA256"
+symbol = "reverse_blocking"
+signature = "bytes->bytes"
+```
+
+```sh
+native_host() {
+  atto-package "$manifest" --profile regular --allow-native reverse "$digest" \
+    --host "$helper" "$store" --native-lock "$lock" "$@"
+}
+native_host install "$image"
+printf abc | native_host call-buffer reverse_blocking 3 | od -An -tx1
+# 03 00 00 00 63 62 61
+```
+
+Both operations validate the lock and dependency graph before exec. Only
+the regular host chooses executables and permissions. A raw call-buffer
+without a lock is rejected. Supply exactly 0 through 16777216 input bytes
+and EOF. Require successful exit and a single little-endian u32 length
+followed by exactly that many bytes (up to 1048576). Apply a host deadline
+and reap the process on cancellation. This is separate from serve-bytes.

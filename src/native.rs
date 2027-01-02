@@ -103,17 +103,16 @@ pub fn execute(args: &[String]) -> Result<u8, String> {
     if profile != "regular" || !Path::new(helper).is_absolute() || !Path::new(store).is_absolute() {
         return Err("regular profile and absolute host paths required".into());
     }
-    match action {
-        [op, _] if op == "install" => {}
-        [op, symbol] if op == "serve-bytes" && identifier(symbol) => {}
+    let action = match action {
+        [flag, ..] if flag == "--native-lock" => buffer_action(action, name, hash)?,
+        [op, _] if op == "install" => action,
+        [op, symbol] if op == "serve-bytes" && identifier(symbol) => action,
         [op, symbol, a, b] if op == "call" && identifier(symbol)
-            && a.parse::<i64>().is_ok() && b.parse::<i64>().is_ok() => {}
+            && a.parse::<i64>().is_ok() && b.parse::<i64>().is_ok() => action,
         [op, symbol, length] if op == "call-bytes" && identifier(symbol)
-            && length.bytes().all(|c| c.is_ascii_digit())
-            && (length == "0" || !length.starts_with('0'))
-            && length.parse::<u32>().is_ok_and(|n| n <= 16 * 1024 * 1024) => {}
-        _ => return Err("expected install FILE, call SYMBOL I64 I64, call-bytes SYMBOL LENGTH or serve-bytes SYMBOL".into()),
-    }
+            && canonical_length(length) => action,
+        _ => return Err("expected install, call, call-bytes, serve-bytes or --native-lock".into()),
+    };
     crate::run("", &args[..6])?;
     let mut command = std::process::Command::new(helper);
     command.env_clear()
@@ -130,4 +129,42 @@ pub fn execute(args: &[String]) -> Result<u8, String> {
     {
         Err("native helper requires Linux".into())
     }
+}
+
+// Trusted, immutable operator input. A matching project declaration alone
+// cannot authorize a symbol, a binary or a different machine architecture.
+fn buffer_action<'a>(action: &'a [String], name: &str, hash: &str) -> Result<&'a [String], String> {
+    let [flag, path, rest @ ..] = action else {
+        return Err("missing buffer lock".into());
+    };
+    if flag != "--native-lock" || !Path::new(path).is_absolute() {
+        return Err("expected absolute native lock".into());
+    }
+    let symbol = match rest {
+        [op, _] if op == "install" => None,
+        [op, symbol, n] if op == "call-buffer" && identifier(symbol)
+            && canonical_length(n) => Some(symbol.as_str()),
+        _ => return Err("expected install FILE or call-buffer SYMBOL LENGTH".into()),
+    };
+    let file = input::open_file(path).map_err(|e| e.to_string())?;
+    let text = input::text(file, 64 * 1024).map_err(|e| e.to_string())?;
+    let parsed = text.parse::<Value>().map_err(|_| "invalid native lock")?;
+    let table = parsed.as_table().ok_or("invalid native lock")?;
+    let field = |key: &str| table.get(key).and_then(Value::as_str);
+    let target = format!("linux-{}", std::env::consts::ARCH);
+    let export = field("symbol").ok_or("missing native symbol")?;
+    if table.len() != 6 || field("abi") != Some("1.2")
+        || field("package") != Some(name) || field("sha256") != Some(hash)
+        || field("target") != Some(target.as_str()) || field("signature") != Some("bytes->bytes")
+        || !identifier(export) || symbol.is_some_and(|s| s != export)
+    {
+        return Err("native lock mismatch".into());
+    }
+    Ok(rest)
+}
+
+fn canonical_length(n: &str) -> bool {
+    n.len() <= 8 && n.bytes().all(|c| c.is_ascii_digit())
+        && (n == "0" || !n.starts_with('0'))
+        && n.parse::<u32>().is_ok_and(|value| value <= 16 * 1024 * 1024)
 }
